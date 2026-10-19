@@ -372,11 +372,11 @@ test('resolveSourceOrder 过滤非法源并回退默认顺序', () => {
     assert.deepStrictEqual(Envs.accessedEnvVars.get('SOURCE_ORDER'), ['dandan', 'local']);
 
     initEnvs({ SOURCE_ORDER: 'nope,unknown' });
-    assert.deepStrictEqual(Envs.resolveSourceOrder(), ['douban', '360', 'renren', 'hanjutv']);
+    assert.deepStrictEqual(Envs.resolveSourceOrder(), ['iqiyi', 'youku', 'imgo', 'tencent', 'bilibili']);
     assert.deepStrictEqual(Envs.accessedEnvVars.get('SOURCE_ORDER'), []);
 
     initEnvs({});
-    assert.deepStrictEqual(Envs.resolveSourceOrder(), ['douban', '360', 'renren', 'hanjutv']);
+    assert.deepStrictEqual(Envs.resolveSourceOrder(), ['iqiyi', 'youku', 'imgo', 'tencent', 'bilibili']);
   } finally {
     restoreProcessEnv(saved);
   }
@@ -744,7 +744,7 @@ test('Globals.init 基于 Envs 生成配置并区分 RAW_ENV_KEYS 与非 RAW 变
     assert.strictEqual(Globals.envs.colorPool, '#FF0000,#00FF00');
     assert.strictEqual(Globals.envs.token, '87654321');
     assert.deepStrictEqual(Globals.envs.platformOrderArr, [null]);
-    assert.deepStrictEqual(Globals.envs.sourceOrderArr, ['douban', '360', 'renren', 'hanjutv']);
+    assert.deepStrictEqual(Globals.envs.sourceOrderArr, ['iqiyi', 'youku', 'imgo', 'tencent', 'bilibili']);
     assert.strictEqual(Globals.envs.episodeTitleFilter instanceof RegExp, true);
     assert.strictEqual(Globals.envs.animeTitleFilter, null);
     // Globals 快照来自 Envs 记账，敏感键以掩码形式出现在预览中
