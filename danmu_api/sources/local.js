@@ -6,19 +6,23 @@ import { titleMatches } from '../utils/common-util.js';
 import { convertToAsciiSum } from '../utils/codec-util.js';
 import { SegmentListResponse } from '../models/dandan-model.js';
 
-const seasonTitle = resource => `${resource.title} 第${normalizeLocalSeason(resource.season)}季`;
+const seasonTitle = resource => {
+  const season = normalizeLocalSeason(resource.season);
+  return season === 0 ? `${resource.title} 特别篇` : `${resource.title} 第${season}季`;
+};
 
 export default class LocalSource extends BaseSource {
   async search(keyword) {
     if (!String(keyword || '').trim()) return [];
     const resources = await listLocalDanmu();
-    return resources.filter(resource => resource?.status === 'ready' && resource.resourceKey && titleMatches(seasonTitle(resource), keyword));
+    const groups = groupLocalDanmuResources(resources.filter(resource => resource?.status === 'ready'));
+    return groups.filter(group => titleMatches(seasonTitle(group), keyword));
   }
 
-  async handleAnimes(sourceAnimes, queryTitle, curAnimes, detailStore = null, querySeason = null) {
-    if (!Array.isArray(sourceAnimes)) return [];
+  async handleAnimes(groups, queryTitle, curAnimes, detailStore = null, querySeason = null) {
+    if (!Array.isArray(groups)) return [];
     const animes = [];
-    for (const group of groupLocalDanmuResources(sourceAnimes)) {
+    for (const group of groups) {
       if (querySeason !== null && group.season !== querySeason) continue;
       if (!titleMatches(seasonTitle(group), queryTitle, querySeason)) continue;
       const { year, season, episodes } = group;

@@ -4,7 +4,7 @@ import { pipeline } from 'stream/promises';
 import fetch from 'node-fetch';
 import { globals } from '../configs/globals.js';
 import { log } from './log-util.js';
-import { titleMatches, stripNonTitleChars, normalizeTitleForMatch, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle } from './common-util.js';
+import { titleMatches, stripNonTitleChars, normalizeTitleForMatch, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle, LANGUAGE_VERSION_REGEX } from './common-util.js';
 import { simplized } from './zh-util.js';
 
 // =====================
@@ -12,6 +12,7 @@ import { simplized } from './zh-util.js';
 // =====================
 
 let memoryCache = null;
+let memoryCacheGeneration = 0;
 let memoryCacheTime = 0;
 let isDownloading = false;
 let downloadLockTime = 0;
@@ -34,6 +35,10 @@ const DOWNLOAD_TIMEOUT_MS = 20000;
 export const PRUNED_ITEM_FIELDS = ['title', 'type', 'sites', 'begin', 'end', 'titleTranslate', '_flatText'];
 const queryCache = new Map();
 
+export function getBangumiDataGeneration() {
+    return memoryCacheGeneration;
+}
+
 // CDN 节点配置：自定义优先，官方备用
 const CDN_SOURCES = {
   custom: [
@@ -50,7 +55,6 @@ const CUSTOM_PACKAGE = '@wan0ge/bangumi-data';
 const OFFICIAL_PACKAGE = 'bangumi-data';
 
 // 预编译全局正则表达式
-const VALID_DUB_REGEX = /(?:普通[话話]|[国國][语語]|中文配音|中配|中文|[粤粵][语語]配音|[粤粵]配|[粤粵][语語]|[台臺]配|[台臺][语語]|港配|港[语語]|字幕|助[听聽]|日[语語]|日配|原版|原[声聲])(?:版)?/;
 const SUFFIX_CLEAN_REGEX = /(?:\s+|^)(?:第?\s*(?:\d+|[一二三四五六七八九十]+)\s*[季期部]|season\s*\d+|s\d+|part\s*\d+|act\s*\d+|phase\s*\d+|the\s+final\s+season|(?:movie|film|ova|oad|sp|剧场版|劇場版|续[篇集]|外传)(?![a-z]))|[:：~～]|\s+.*?篇|(?<=\s|^)\d+$/gi;
 const WHITESPACE_REGEX = /\s+/g;
 const COMMA_SPLIT_REGEX = /[,，]/;
@@ -299,6 +303,7 @@ export async function initBangumiData(deployPlatform, isDataDependentRequest = f
             const startTime = Date.now(); 
 
             memoryCache = JSON.parse(fs.readFileSync(cachePath, 'utf-8'));
+            memoryCacheGeneration++;
 
             // 兼容既有缓存：特征指纹缺失时就地重建，供本次检索使用。
             // 缓存登记的字段清单与当前不一致时说明其未按当前规则裁剪，保留现有数据服务本次请求并在后台串行下载重新裁剪，不阻塞当前操作。
@@ -332,6 +337,7 @@ export async function initBangumiData(deployPlatform, isDataDependentRequest = f
         } catch (e) {
             log("error", "[system] [Bangumi-Data] 磁盘缓存解析失败，准备重新下载", e.message);
             memoryCache = null; 
+            memoryCacheGeneration++;
         }
     }
 
@@ -519,6 +525,7 @@ async function downloadAndCache(cachePath) {
 
         // 数据处理流
         memoryCache = winner.resultData;
+        memoryCacheGeneration++;
         parseTimeMs = winner.pruneCost;
 		buildInvertedIndex(memoryCache.items);
         queryCache.clear();
@@ -704,16 +711,20 @@ export async function searchBangumiData(keyword, siteKeys) {
             else if (querySeason === 1) {
                 return itemSeason === null || itemSeason === 1;
             }
+            // Season 00 仅接受明确标记为特别篇/OVA 的条目。
+            else if (querySeason === 0) {
+                return itemSeason === 0;
+            }
             return true;
         });
 
-        // 仅当过滤后结果不为空时应用，防止由于解析缺失导致结果被误杀清空
-        if (tempFiltered.length > 0) {
+        // S00 必须保持严格过滤；其他季度仍在过滤为空时回退，防止解析缺失导致结果被误杀清空。
+        if ((querySeason === 0 && tempFiltered.length === 0) || tempFiltered.length > 0) {
             finalItems = tempFiltered;
         }
     }
 
-    const validDubRegex = VALID_DUB_REGEX;
+    const validDubRegex = LANGUAGE_VERSION_REGEX;
     const results = [];
 
     // 特定站点分发与区域版本/配音版本构建
@@ -831,6 +842,7 @@ export function clearBangumiDataCache(clearDisk = false) {
     if (memoryCache !== null) {
         const itemCount = memoryCache.items ? memoryCache.items.length : 0;
         memoryCache = null; // 切断引用，等待 GC 回收
+        memoryCacheGeneration++;
         memoryCacheTime = 0; // 重置寿命时钟
         queryCache.clear(); // 释放查询缓存
         charInvertedIndex.clear(); // 释放倒排索引内存

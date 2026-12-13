@@ -1,9 +1,18 @@
-// 日志工具：日志级别过滤、参数拼接与脱敏、logBuffer 裁剪、上海时区时间戳、JSON 格式化
+// 日志工具：日志级别过滤、参数拼接与脱敏、logBuffer 裁剪、上海时区时间戳、JSON 格式化、日志首标签归属与行解析
 
 import test from 'node:test';
 import assert from 'node:assert';
-import { log, formatLogMessage } from '../../utils/log-util.js';
-import { globals } from '../../configs/globals.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+import {
+    log, formatLogMessage, observeProbeHttp, probeCommentResponse, probeRecoveryCandidates, recordProbeIncomplete
+} from '../../utils/log-util.js';
+import { Globals, globals } from '../../configs/globals.js';
+import { logviewJsContent } from '../../ui/js/logview.js';
+import { getAllSourceMetas } from '../../sources/registry.js';
+import { toLogSourceName } from '../../utils/http-util.js';
 
 // 临时接管 console 以收集真实输出，结束后恢复，避免污染测试输出
 function captureConsole(levels, fn) {
@@ -190,4 +199,202 @@ test('formatLogMessage 对非 JSON 与非法/边缘入参的行为', () => {
     // JSON.parse 的强制转换：null → "null" → null；undefined 解析失败，原样返回
     assert.equal(formatLogMessage(null), 'null');
     assert.equal(formatLogMessage(undefined), undefined);
+});
+
+// 日志标签与行解析测试：在 vm 中执行 ui/js/logview.js 片段，直接取用其分类函数、分类表与行解析
+const logviewContext = vm.createContext({ window: {} });
+vm.runInContext(logviewJsContent, logviewContext);
+const { getLogCategory, parseLogLines } = logviewContext;
+const LOG_CATEGORIES = new Set(vm.runInContext('tagGroupOrder.flat()', logviewContext));
+
+function walkSourceFiles(dir, out = []) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+            if (entry.name === 'tests' || entry.name === 'node_modules') continue;
+            walkSourceFiles(full, out);
+        } else if (entry.name.endsWith('.js') && !entry.name.endsWith('.test.js')) {
+            out.push(full);
+        }
+    }
+    return out;
+}
+
+test('log 标签：生产日志首标签均落在 logview 归属分类内', () => {
+    const srcRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+    const aliens = [];
+    for (const file of walkSourceFiles(srcRoot)) {
+        const source = fs.readFileSync(file, 'utf8');
+        for (const call of source.matchAll(/\blog\(\s*['"](?:info|warn|error|debug|success)['"]\s*,\s*/g)) {
+            const rest = source.slice(call.index + call[0].length).replace(/^[`'"]/, '');
+            const prefix = rest.match(/^(\s*(?:\[[^\]]*\])+)/);
+            if (!prefix) continue;
+            const firstTag = prefix[1].match(/\[([^\]]*)\]/)[1].trim();
+            // 由模板变量或字符串拼接构造的标签在运行时才确定，静态扫描跳过
+            if (/\$\{|['`+]/.test(firstTag)) continue;
+            const category = getLogCategory(prefix[1]);
+            if (category !== '_inherit_' && !LOG_CATEGORIES.has(category)) {
+                aliens.push(`${path.relative(srcRoot, file)}: [${firstTag}] -> ${category}`);
+            }
+        }
+    }
+    assert.deepEqual(aliens, [], `存在未归属的日志首标签：${aliens.join(', ')}`);
+});
+
+test('log 标签：源、接口、配置与 worker 的日志均带首标签', () => {
+    const pkgRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+    const files = ['sources', 'apis', 'configs']
+        .flatMap(layer => walkSourceFiles(path.join(pkgRoot, layer)))
+        .concat(path.join(pkgRoot, 'worker.js'));
+    const missing = [];
+    for (const file of files) {
+        const source = fs.readFileSync(file, 'utf8');
+        for (const call of source.matchAll(/\blog\(\s*['"](?:info|warn|error|debug|success)['"]\s*,\s*/g)) {
+            const rest = source.slice(call.index + call[0].length);
+            // 首参为方括号标签，或运行时拼出的标签变量，均视为带标签
+            if (/^[`'"]\s*\[/.test(rest) || /^[`'"]\s*\$\{/.test(rest) || /^['"]\s*\+/.test(rest)) continue;
+            const line = source.slice(0, call.index).split('\n').length;
+            missing.push(`${path.relative(pkgRoot, file)}:${line}`);
+        }
+    }
+    assert.deepEqual(missing, [], `缺少首标签的日志：${missing.join(', ')}`);
+});
+
+test('log 标签：源的日志规范名映射均落在 logview 归属分类内', () => {
+    // 注册表与 http-util 各自维护调度键到日志名的映射，两处结果都要落在分类集内
+    const names = getAllSourceMetas().flatMap(meta => [meta.logName, toLogSourceName(meta.key)]);
+    const aliens = names.filter(name => !LOG_CATEGORIES.has(getLogCategory(`[${name}]`)));
+    assert.deepEqual(aliens, [], `存在未归属的源日志规范名：${aliens.join(', ')}`);
+});
+
+test('log 标签：多行日志的续行沿用所属记录的分类', () => {
+    const text = [
+        '[2026-10-31T08:00:00.000+08:00] info: [merge][Phase 2: Standard] [tencent] 映射详情:',
+        '   [已路由映射] 第1集 <-> 第1集 (Rule: E1>E1)',
+        '   [路由失败] 主源找不到 E2 <-> 第3集',
+        '',
+        '[2026-10-31T08:00:01.000+08:00] warn: [system] [redis] 连接未就绪',
+    ].join('\n');
+    assert.deepEqual(parseLogLines(text).map(row => [row.type, row._category]), [
+        ['info', 'merge'],
+        ['info', '_inherit_'],
+        ['info', '_inherit_'],
+        ['warn', 'system'],
+    ]);
+});
+
+test('log 标签：前端通知归入 system，带标签的通知按标签归类', () => {
+    const context = vm.createContext({ window: {}, document: { getElementById: () => null } });
+    vm.runInContext('var logs = [];', context);
+    vm.runInContext(logviewJsContent, context);
+    context.addLog('日志已清空');
+    context.addLog('[tencent] 手动标记');
+    assert.deepEqual(vm.runInContext('logs', context).map(entry => entry._category), ['system', 'tencent']);
+});
+
+test('log 标签：渲染时续行与记录同组，筛选按钮按分类顺序生成', () => {
+    const container = { innerHTML: '', scrollTop: 0, scrollHeight: 0 };
+    // 供 applyLogFilter 遍历：按已生成的 HTML 还原出带 data-category 的行对象
+    Object.defineProperty(container, 'children', {
+        get() {
+            return [...this.innerHTML.matchAll(/data-category="([^"]+)"/g)].map(m => ({
+                dataset: { category: m[1] },
+                classList: { toggle() {} }
+            }));
+        }
+    });
+    const filters = { innerHTML: '' };
+    const elements = { 'log-container': container, 'log-filters': filters, 'log-logs': { style: { display: 'block' } } };
+    const context = vm.createContext({ window: {}, document: { getElementById: id => elements[id] || null } });
+    vm.runInContext('var logs = [];', context);
+    vm.runInContext(logviewJsContent, context);
+    context.rows = context.parseLogLines([
+        '[2026-10-31T08:00:00.000+08:00] info: [merge][Phase 2: Standard] [tencent] 映射详情:',
+        '   [已路由映射] 第1集 <-> 第1集',
+        '[2026-10-31T08:00:01.000+08:00] info: [system] [redis] 连接就绪',
+    ].join('\n'));
+    vm.runInContext('logs = rows', context);
+    context.renderLogs();
+    assert.deepEqual([...container.innerHTML.matchAll(/data-category="([^"]+)"/g)].map(m => m[1]), ['merge', 'merge', 'system']);
+    assert.deepEqual([...filters.innerHTML.matchAll(/setLogFilter\('([^']+)'\)/g)].map(m => m[1]), ['ALL', 'system', 'merge']);
+});
+
+const probeResponse = comments => new Response(JSON.stringify({ comments }));
+const probeCandidate = number => ({ resAnime: { animeId: number }, resEpisode: { episodeId: number, url: `fixture:${number}` } });
+
+test('comment probe distinguishes successful emptiness, swallowed failures and unobserved results', async () => {
+    assert.equal(await probeCommentResponse(async () => probeResponse([])), 'unknown');
+    assert.equal(await probeCommentResponse(async () => probeResponse([{ m: 'ok' }])), 'available');
+    assert.equal(await probeCommentResponse(async () => {
+        await observeProbeHttp(async () => ({ status: 200 }));
+        return probeResponse([]);
+    }), 'empty');
+    assert.equal(await probeCommentResponse(async () => {
+        try { await observeProbeHttp(async () => { throw new Error('offline'); }); } catch {}
+        await observeProbeHttp(async () => ({ status: 200 }));
+        return probeResponse([]);
+    }), 'unknown');
+    assert.equal(await probeCommentResponse(async () => {
+        await observeProbeHttp(async () => ({ status: 200 }));
+        recordProbeIncomplete();
+        return probeResponse([]);
+    }), 'unknown');
+    assert.equal(await probeCommentResponse(async () => new Response('{}', { status: 404 })), 'unknown');
+});
+
+test('comment probe source parsing errors after successful HTTP are not confirmed-empty results', async context => {
+    Globals.init({ LOG_LEVEL: 'error' });
+    context.mock.method(console, 'error', () => {});
+    assert.equal(await probeCommentResponse(async () => {
+        await observeProbeHttp(async () => ({ status: 200 }));
+        log('error', '[fixture] invalid episode payload');
+        return probeResponse([]);
+    }), 'unknown');
+});
+
+test('comment probe observations are isolated across concurrent calls and retries', async context => {
+    Globals.init({ LOG_LEVEL: 'error' });
+    const attempts = new Map();
+    context.mock.method(globalThis, 'fetch', async url => {
+        attempts.set(url, (attempts.get(url) || 0) + 1);
+        if (url.includes('failed')) throw new Error('offline');
+        return probeResponse([]);
+    });
+    const { httpGet, httpPost } = await import('../../utils/http-util.js');
+    const statuses = await Promise.all(['success', 'failed', 'post'].map(name => probeCommentResponse(async () => {
+        try {
+            if (name === 'post') await httpPost(`https://fixture.invalid/${name}`, '{}');
+            else await httpGet(`https://fixture.invalid/${name}`);
+        } catch {}
+        return probeResponse([]);
+    })));
+    assert.deepEqual(statuses, ['empty', 'unknown', 'empty']);
+});
+
+test('comment probe ordering, duplicate links, candidate limit and unknown fallback', async () => {
+    const candidates = [probeCandidate(1), probeCandidate(2), probeCandidate(3), probeCandidate(4)];
+    const calls = [];
+    const result = await probeRecoveryCandidates([candidates[0], candidates[0], ...candidates.slice(1)], async item => {
+        calls.push(item.resAnime.animeId);
+        return 'empty';
+    });
+    assert.deepEqual(calls, [1, 2, 3]);
+    assert.equal(result.selected.resAnime.animeId, 4);
+    assert.equal((await probeRecoveryCandidates(candidates.slice(0, 2), async () => 'empty')).selected, null);
+    const available = await probeRecoveryCandidates(candidates, async item => item.resAnime.animeId === 2 ? 'available' : 'unknown');
+    assert.equal(available.selected.resAnime.animeId, 2);
+    const unknown = await probeRecoveryCandidates(candidates, async () => { throw new Error('timeout'); });
+    assert.equal(unknown.selected.resAnime.animeId, 1);
+});
+
+test('comment probe budget prevents starting another probe but does not cancel the active request', async () => {
+    let time = 0;
+    let calls = 0;
+    const result = await probeRecoveryCandidates([probeCandidate(1), probeCandidate(2)], async () => {
+        calls++;
+        time = 11000;
+        return 'empty';
+    }, { now: () => time });
+    assert.equal(calls, 1);
+    assert.equal(result.selected.resAnime.animeId, 2);
 });

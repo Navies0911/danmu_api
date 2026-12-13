@@ -10,7 +10,7 @@ import vm from 'node:vm';
 import { spawnSync } from 'node:child_process';
 import { Season } from '../../models/dandan-model.js';
 import { logviewJsContent } from '../../ui/js/logview.js';
-import { buildLocalDanmuResourceKey, groupLocalDanmuResources, parseLocalDanmu, normalizeLocalSeason } from '../../utils/local-danmu-parser.js';
+import { buildLegacyLocalDanmuResourceKey, buildLocalDanmuResourceKey, groupLocalDanmuResources, parseLocalDanmu, normalizeLocalSeason } from '../../utils/local-danmu-parser.js';
 import { localDanmuExpected, localDanmuJson } from '../helpers/local-danmu.js';
 
 test('UTF-8 JSON preserves a literal replacement character without changing encoding', () => {
@@ -148,17 +148,32 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,黑色底部`;
   const bare = String.raw`Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\a6}顶部`;
   assert.equal(parseLocalDanmu(Buffer.from(bare), 'test.ssa').comments[0].p, '1.00,5,16777215');
 });
-test('local seasons default to one and reject invalid season numbers', () => {
+test('local seasons default to one, allow zero, and reject invalid season numbers', () => {
   for (const value of [undefined, null, '', '  ']) assert.equal(normalizeLocalSeason(value), 1);
   for (const value of [2, '2', 'S02', '第2季', 'Season 2']) assert.equal(normalizeLocalSeason(value), 2);
-  for (const value of [0, -1, '2.5', 'abc', '9007199254740992']) assert.equal(normalizeLocalSeason(value), null);
+  for (const value of [0, '0', 'S00', '第0季', 'Season 0']) assert.equal(normalizeLocalSeason(value), 0);
+  for (const value of [-1, '2.5', 'abc', '9007199254740992']) assert.equal(normalizeLocalSeason(value), null);
 });
 test('season keys preserve legacy first-season links and isolate later seasons', () => {
   const fields = { title: '逐玉', year: 2026, type: 'TV', episode: 5 };
-  assert.equal(buildLocalDanmuResourceKey(fields), '逐玉|2026|tv|5');
-  assert.equal(buildLocalDanmuResourceKey({ ...fields, season: 1 }), '逐玉|2026|tv|5');
+  assert.equal(buildLegacyLocalDanmuResourceKey(fields), '逐玉|2026|tv|5');
+  assert.match(buildLocalDanmuResourceKey(fields), /^v2-[0-9a-f]{64}$/);
+  assert.equal(buildLocalDanmuResourceKey({ ...fields, season: 1 }), buildLocalDanmuResourceKey(fields));
   assert.notEqual(buildLocalDanmuResourceKey({ ...fields, season: 2 }), buildLocalDanmuResourceKey(fields));
+  assert.notEqual(buildLocalDanmuResourceKey({ ...fields, season: 0 }), buildLocalDanmuResourceKey(fields));
+  assert.equal(buildLegacyLocalDanmuResourceKey({ ...fields, season: 0 }), '逐玉|2026|tv|s0|5');
   assert.throws(() => buildLocalDanmuResourceKey({ ...fields, season: -1 }), /季数/);
+});
+test('extension-like title endings are distinct and an ambiguous legacy group is separated', () => {
+  const fields = { year: 2020, type: 'tv', season: 1 };
+  const rows = [
+    { ...fields, title: 'Manual.json', episode: 1 },
+    { ...fields, title: 'Manual.xml', episode: 2 },
+  ];
+  assert.notEqual(buildLocalDanmuResourceKey(rows[0]), buildLocalDanmuResourceKey({ ...rows[1], episode: 1 }));
+  const groups = groupLocalDanmuResources(rows.map(row => ({ ...row, resourceKey: buildLegacyLocalDanmuResourceKey(row) })));
+  assert.equal(groups.length, 2);
+  assert.ok(groups.every(group => group.groupKey.startsWith('v2-')));
 });
 test('grouping uses title, year, type and season while sorting actual episode numbers', () => {
   const fields = { title: '逐玉', year: 2026, type: 'TV', season: 1, episode: 10, count: 3, size: 100 };
@@ -178,4 +193,19 @@ test('grouping uses title, year, type and season while sorting actual episode nu
   assert.equal(firstSeason.count, 5);
   assert.equal(firstSeason.size, 200);
   assert.ok(groups.every(group => group.episodes.every(resource => !('comments' in resource))));
+});
+test('season zero groups specials separately from the first season', () => {
+  const fields = { title: '特别篇资源', year: 2026, type: 'ova', season: 0, count: 2, size: 50 };
+  const rows = [
+    { ...fields, episode: 2, count: 1 },
+    { ...fields, episode: 1, count: 3 },
+    { ...fields, season: 1, episode: 1 },
+  ].map(row => ({ ...row, resourceKey: buildLocalDanmuResourceKey(row) }));
+  const groups = groupLocalDanmuResources(rows);
+  const zero = groups.find(group => group.season === 0);
+  assert.ok(zero);
+  assert.deepEqual(zero.episodes.map(resource => resource.episode), [1, 2]);
+  assert.equal(zero.episodeCount, 2);
+  assert.equal(zero.count, 4);
+  assert.ok(groups.some(group => group.season === 1));
 });

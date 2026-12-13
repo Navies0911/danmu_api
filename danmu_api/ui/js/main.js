@@ -171,6 +171,42 @@ function buildApiUrl(path, isSystemPath = false) {
     return res;
 }
 
+function applyAnimeCoverFallback(img) {
+    if (!img || img.dataset?.coverFallbackApplied) return;
+    if (img.dataset) img.dataset.coverFallbackApplied = '1';
+    img.onerror = null;
+    img.src = "data:image/svg+xml;charset=UTF-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='150' height='200'%3E%3Crect width='150' height='200' fill='%2320242b'/%3E%3Ctext x='75' y='100' fill='%238b98a9' font-size='14' text-anchor='middle' dominant-baseline='middle'%3E%E6%9A%82%E6%97%A0%E5%B0%81%E9%9D%A2%3C/text%3E%3C/svg%3E";
+}
+
+// 配置项按声明顺序排列，未在声明表中的变量按原始顺序追加，显示顺序与配置读取顺序无关
+function orderEnvKeysByDeclaration(originalKeys, declaredKeys) {
+  const declared = declaredKeys.filter(key => originalKeys.includes(key));
+  const extras = originalKeys.filter(key => !declaredKeys.includes(key));
+  return declared.concat(extras);
+}
+
+// 按声明顺序把环境变量归入分类，供系统设置页按分类渲染
+function groupEnvVarsByCategory(originalEnvVars, envVarConfig) {
+  const categorized = {};
+  const declaredKeys = Object.keys(envVarConfig || {});
+  orderEnvKeysByDeclaration(Object.keys(originalEnvVars), declaredKeys).forEach(key => {
+    const varConfig = envVarConfig?.[key] || { category: 'system', type: 'text', description: '未分类配置项' };
+    const category = varConfig.category || 'system';
+    if (!categorized[category]) categorized[category] = [];
+    categorized[category].push({
+      key: key,
+      value: originalEnvVars[key],
+      description: varConfig.description || '',
+      type: varConfig.type || 'text',
+      min: varConfig.min,
+      max: varConfig.max,
+      options: varConfig.options || [],
+      sources: varConfig.sources || null
+    });
+  });
+  return categorized;
+}
+
 // 从API加载真实环境变量数据
 function loadEnvVariables() {
     // 从API获取真实配置数据
@@ -200,39 +236,12 @@ function loadEnvVariables() {
             // 用户未手动选择时，跟随系统深浅色变更
             window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function (e) {
                 if (!getStoredColorScheme()) {
-                    document.body.dataset.colorScheme = e.matches ? 'dark' : 'light';
-                    document.documentElement.dataset.colorScheme = e.matches ? 'dark' : 'light';
-                    updateColorSchemeToggle();
+                    transitionToColorScheme(e.matches ? 'dark' : 'light', false);
                 }
             });
 
             // 重新组织数据结构以适配现有UI
-            envVariables = {};
-            
-            // 将原始环境变量转换为UI所需格式
-            // 这里需要将原始环境变量按类别组织
-            Object.keys(originalEnvVars).forEach(key => {
-                // 从envVarConfig获取配置信息
-                const varConfig = config.envVarConfig?.[key] || { category: 'system', type: 'text', description: '未分类配置项' };
-                const category = varConfig.category || 'system';
-                
-                // 如果该分类不存在，创建它
-                if (!envVariables[category]) {
-                    envVariables[category] = [];
-                }
-                
-                // 添加到对应分类，包含完整的配置信息
-                envVariables[category].push({
-                    key: key,
-                    value: originalEnvVars[key],
-                    description: varConfig.description || '',
-                    type: varConfig.type || 'text',
-                    min: varConfig.min,
-                    max: varConfig.max,
-                    options: varConfig.options || [], // 仅对 select 和 multi-select 类型有效
-                    sources: varConfig.sources || null // 仅对 DANMU_OFFSET 等需要来源配置的有效
-                });
-            });
+            envVariables = groupEnvVarsByCategory(originalEnvVars, config.envVarConfig);
             
             // 渲染环境变量列表
             renderEnvList();
@@ -496,6 +505,12 @@ function switchSection(section, event = null) {
                     fetchRealLogs();
                 }
             }
+            // 如果切换到请求记录页面，则立即刷新记录
+            if (section === 'request-records') {
+                if (typeof renderRequestRecords === 'function') {
+                    renderRequestRecords();
+                }
+            }
         }
     } else {
         // 对于非受保护页面（如配置预览），正常切换
@@ -684,13 +699,40 @@ init();
 // 明暗模式切换
 function toggleColorScheme() {
     const currentScheme = document.body.dataset.colorScheme || 'light';
-    const newScheme = currentScheme === 'dark' ? 'light' : 'dark';
+    transitionToColorScheme(currentScheme === 'dark' ? 'light' : 'dark');
+}
+
+/** 开关做法：先放大，等放大过渡结束再截取快照，过渡结束后缩小（时长与样式表的 transform 过渡一致） */
+const SCHEME_SWITCH_SCALE_MS = 220;
+
+/**
+ * 以开关为圆心展开圆形裁剪，把页面过渡到指定明暗模式
+ * @param {string} scheme - 目标模式（light / dark）
+ * @param {boolean} persist - 是否保存为手动偏好；跟随系统时传入 false
+ */
+let isSchemeSwitching = false;
+
+function transitionToColorScheme(scheme, persist = true) {
     const btn = document.getElementById('theme-scheme-toggle');
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     if (!document.startViewTransition || !btn || reducedMotion) {
-        applyColorScheme(newScheme);
+        applyColorScheme(scheme, persist);
         return;
     }
+    // 上一次切换未结束时忽略新请求，避免两个视图过渡几乎同时启动
+    if (isSchemeSwitching) return;
+    isSchemeSwitching = true;
+    btn.classList.add('is-scheme-switching');
+    setTimeout(function () { runSchemeTransition(scheme, persist, btn); }, SCHEME_SWITCH_SCALE_MS);
+}
+
+/**
+ * 执行圆形裁剪过渡，结束后把开关恢复原尺寸
+ * @param {string} scheme - 目标模式（light / dark）
+ * @param {boolean} persist - 是否保存为手动偏好
+ * @param {HTMLElement} btn - 明暗开关按钮
+ */
+function runSchemeTransition(scheme, persist, btn) {
     // 以开关中心为圆心、到最远角的距离为半径展开圆形裁剪
     const rect = btn.getBoundingClientRect();
     const centerX = rect.left + rect.width / 2;
@@ -699,7 +741,15 @@ function toggleColorScheme() {
         Math.max(centerX, window.innerWidth - centerX),
         Math.max(centerY, window.innerHeight - centerY),
     );
-    const transition = document.startViewTransition(function () { applyColorScheme(newScheme); });
+    let transition;
+    try {
+        transition = document.startViewTransition(function () { applyColorScheme(scheme, persist); });
+    } catch (error) {
+        // 视图过渡未能启动时直接应用主题，并解除占用，避免后续切换一直被忽略
+        applyColorScheme(scheme, persist);
+        finishSchemeSwitch(btn);
+        return;
+    }
     transition.ready.then(function () {
         document.documentElement.animate(
             {
@@ -711,15 +761,27 @@ function toggleColorScheme() {
             { duration: 600, easing: 'ease-out', pseudoElement: '::view-transition-new(root)' },
         );
     }).catch(function () { /* 过渡被中断时无需处理，主题已应用 */ });
+    transition.finished.finally(function () { finishSchemeSwitch(btn); });
 }
 
-/** 应用明暗模式并保存偏好；切换期间关闭元素自身的颜色过渡，避免视图快照捕获中间态 */
-function applyColorScheme(scheme) {
+/**
+ * 结束一次切换：恢复开关尺寸并解除占用
+ * @param {HTMLElement} btn - 明暗开关按钮
+ */
+function finishSchemeSwitch(btn) {
+    btn.classList.remove('is-scheme-switching');
+    isSchemeSwitching = false;
+}
+
+// ===== 明暗模式切换 =====
+
+/** 应用明暗模式；切换期间关闭元素自身的颜色过渡，避免视图快照捕获中间态。persist 为 false 时不写入手动偏好 */
+function applyColorScheme(scheme, persist = true) {
     const root = document.documentElement;
     root.classList.add('theme-switching');
     document.body.dataset.colorScheme = scheme;
     root.dataset.colorScheme = scheme;
-    storeColorScheme(scheme);
+    if (persist) storeColorScheme(scheme);
     updateColorSchemeToggle();
     requestAnimationFrame(function () { root.classList.remove('theme-switching'); });
 }

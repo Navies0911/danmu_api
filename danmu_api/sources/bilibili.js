@@ -5,11 +5,19 @@ import { httpGet, httpGetWithStreamCheck } from "../utils/http-util.js";
 import { parseDanmakuBase64, md5, convertToAsciiSum, decodeHtmlEntities } from "../utils/codec-util.js";
 import { generateValidStartDate } from "../utils/time-util.js";
 import { addAnime, removeEarliestAnime } from "../utils/cache-util.js";
-import { titleMatches, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle, extractEpisodeNumberFromTitle } from "../utils/common-util.js";
+import { titleMatches, titleDecisionMeta, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle, extractEpisodeNumberFromTitle, withDubVersionLabel, stripDubVersionLabel, normalizeTitleForMatch, formatDubVersionTitle } from "../utils/common-util.js";
+import { recordTitleDecision } from "../utils/pipeline-trace.js";
 import { SegmentListResponse } from '../models/dandan-model.js';
 import { simplized } from "../utils/zh-util.js";
 import { getTmdbJaOriginalTitle, smartTitleReplace } from "../utils/tmdb-util.js";
 import { searchBangumiData } from '../utils/bangumi-data-util.js';
+
+// 两个标题去掉配音版本标注后是否一致，用于识别同一作品的不同配音季
+const sameTitleExceptDubVersion = (left, right) => {
+  const a = normalizeTitleForMatch(stripDubVersionLabel(left)).toLowerCase();
+  const b = normalizeTitleForMatch(stripDubVersionLabel(right)).toLowerCase();
+  return Boolean(a && a === b);
+};
 
 // =====================
 // 获取b站弹幕
@@ -38,20 +46,34 @@ export default class BilibiliSource extends BaseSource {
       // b23.tv 第一跳会在 Location 中给出真实 B 站地址。
       // 只读取第一跳，避免继续访问最终页面时被 B 站页面风控返回 412。
       const timeout = parseInt(globals.vodRequestTimeout || '5000', 10) || 5000;
-      const controller = new AbortController();
-      timeoutId = setTimeout(() => controller.abort(), timeout);
-      const fetchFn = typeof fetch === 'function' ? fetch : (await import('node-fetch')).default;
-      const response = await fetchFn(shortUrl, {
-        method: 'GET',
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
-        },
-        signal: controller.signal,
-        redirect: 'manual'
-      });
-
-      const location = response.headers?.get?.('location') || response.headers?.get?.('Location');
-      const finalUrl = location ? new URL(location, shortUrl).toString() : response.url;
+      let location;
+      let responseUrl;
+      if (globalThis.__FORWARD_WIDGET__ === true) {
+        const response = await httpGet(shortUrl, {
+          headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36' },
+          timeout,
+          allow_redirects: false,
+          validStatusCodes: [301, 302, 303, 307, 308],
+        });
+        location = response.headers?.get?.('location') || response.headers?.get?.('Location')
+          || response.headers?.location || response.headers?.Location;
+        responseUrl = response.finalUrl || response.url;
+      } else {
+        const controller = new AbortController();
+        timeoutId = setTimeout(() => controller.abort(), timeout);
+        const fetchFn = typeof fetch === 'function' ? fetch : (await import('node-fetch')).default;
+        const response = await fetchFn(shortUrl, {
+          method: 'GET',
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
+          },
+          signal: controller.signal,
+          redirect: 'manual'
+        });
+        location = response.headers?.get?.('location') || response.headers?.get?.('Location');
+        responseUrl = response.url;
+      }
+      const finalUrl = location ? new URL(location, shortUrl).toString() : responseUrl;
       if (finalUrl && finalUrl !== shortUrl) {
         log("info", `[bilibili] b23.tv 短链接已解析为: ${finalUrl}`);
         return finalUrl;
@@ -448,7 +470,25 @@ export default class BilibiliSource extends BaseSource {
   }
 
   /**
+   * 按集号升序排列分集：集号全部可提取时按集号排序，否则按备用比较器排列
+   * @param {Array} episodes - 分集数组
+   * @param {Function} getNumber - 取集号来源的函数
+   * @param {Function|null} fallback - 集号无法提取时的备用比较器
+   */
+  _sortEpisodesByNumber(episodes, getNumber, fallback = null) {
+    const numbers = episodes.map(getNumber);
+    if (numbers.every(number => number !== null)) {
+      episodes.forEach((episode, i) => episode._sortKey = numbers[i]);
+      episodes.sort((a, b) => a._sortKey - b._sortKey);
+    } else if (fallback) {
+      episodes.sort(fallback);
+    }
+  }
+
+  /**
    * 获取番剧分集列表
+   * @param {string|number} seasonId - B站 season_id
+   * @returns {Promise<Array>}
    */
   async _getPgcEpisodes(seasonId) {
     let rawEpisodes = [];
@@ -475,6 +515,10 @@ export default class BilibiliSource extends BaseSource {
                 rawEpisodes = data.result.main_section?.episodes || data.result.episodes || [];
                 // 从详情接口提取番剧主封面，供搜索结果未提供 imageUrl 时使用
                 if (data.result.cover) rawEpisodes._cover = data.result.cover;
+                // 季标题带配音版本标注（如「假面骑士ZZZ（中配）」），供标题标注与版本辨识使用
+                if (data.result.title) rawEpisodes._seasonTitle = data.result.title;
+                // 同 tv id 下的兄弟季，用于识别同一作品的原声季与配音季
+                if (Array.isArray(data.result.seasons)) rawEpisodes._seasons = data.result.seasons;
                 if (rawEpisodes.length > 0) break;
             }
         } catch(e) {
@@ -487,7 +531,20 @@ export default class BilibiliSource extends BaseSource {
         return [];
     }
 
-    const episodes = rawEpisodes.map((ep, index) => {
+    // 预告集与正片共用集号：B 站用 badge 标注预告；badge 缺失时要求 section_type 为 1 且标题为
+    // 「第N集预告」这类形态，正片标题以「预告」结尾（如「来自杀手的预告」）不会被排除
+    const isPreviewEpisode = ep => {
+      if (ep.badge === '预告') return true;
+      if (ep.section_type !== 1) return false;
+      const title = String(ep.show_title || ep.title || '').trim();
+      return title === '预告' || /^(?:第\s*)?\d+\s*[集话話期]?\s*预告$/.test(title);
+    };
+    const playableEpisodes = rawEpisodes.filter(ep => !isPreviewEpisode(ep));
+    if (playableEpisodes.length > 0 && playableEpisodes.length < rawEpisodes.length) {
+      log("info", `[bilibili] 去掉 ${rawEpisodes.length - playableEpisodes.length} 个预告集`);
+    }
+
+    const episodes = (playableEpisodes.length > 0 ? playableEpisodes : rawEpisodes).map((ep, index) => {
         let displayTitle = "";
 
         if (ep.show_title) {
@@ -509,8 +566,14 @@ export default class BilibiliSource extends BaseSource {
         };
     });
 
-    // 将详情接口封面转移到返回数组（.map() 产生新数组，不会继承原数组属性）
+    // 详情接口的分集顺序与底层主键 ep_id 均可能与集号不一致（ep_id 常随集号递减）；
+    // 优先按标题中的集号升序，任一集无法提取集号时保持接口返回顺序
+    this._sortEpisodesByNumber(episodes, episode => extractEpisodeNumberFromTitle(episode.title));
+
+    // 将详情接口封面、季标题与兄弟季列表转移到返回数组（.map() 产生新数组，不会继承原数组属性）
     if (rawEpisodes._cover) episodes._cover = rawEpisodes._cover;
+    if (rawEpisodes._seasonTitle) episodes._seasonTitle = rawEpisodes._seasonTitle;
+    if (rawEpisodes._seasons) episodes._seasons = rawEpisodes._seasons;
 
     log("info", `[bilibili] 获取到 ${episodes.length} 个番剧分集`);
     return episodes;
@@ -618,11 +681,19 @@ export default class BilibiliSource extends BaseSource {
 
     // 基础标题与季度匹配过滤
     // 港澳台资源不做严格标题匹配，其他资源根据当前标题或别名池（已包含原标题和 org_title）验证查询匹配度
-    let filteredAnimes = sourceAnimes.filter(anime => 
-        anime.isOversea || 
-        titleMatches(anime.title, queryTitle, querySeason) || 
-        (anime.aliases && anime.aliases.some(alias => titleMatches(alias, queryTitle, querySeason)))
-    );
+    let filteredAnimes = sourceAnimes.filter(anime => {
+        if (anime.isOversea) {
+            // 直接放行也是一种判定结果，登记后接口详情才能解释该候选为何被保留
+            recordTitleDecision({
+                ...titleDecisionMeta(),
+                group: anime.title, value: anime.title, source: 'bilibili', query: queryTitle,
+                matched: true, reason: '港澳台资源不做标题匹配，直接保留',
+            });
+            return true;
+        }
+        return titleMatches(anime.title, queryTitle, querySeason, false, 0.8, anime.title)
+            || (anime.aliases && anime.aliases.some(alias => titleMatches(alias, queryTitle, querySeason, false, 0.8, anime.title)));
+    });
 
     // 提取搜索词中的明确季度信息或使用传入的季度参数
     const resolvedQuerySeason = querySeason !== null ? querySeason : getExplicitSeasonNumber(queryTitle);
@@ -680,13 +751,7 @@ export default class BilibiliSource extends BaseSource {
              });
 
              // 优先从 index_title 提取集号排序，任一无法提取则退回到 ep_id 排序
-             const sortKeys = links.map(l => extractEpisodeNumberFromTitle(l.name));
-             if (sortKeys.every(k => k !== null)) {
-               links.forEach((l, i) => l._sortKey = sortKeys[i]);
-               links.sort((a, b) => a._sortKey - b._sortKey);
-             } else {
-               links.sort((a, b) => a._id - b._id);
-             }
+             this._sortEpisodesByNumber(links, link => extractEpisodeNumberFromTitle(link.name), (a, b) => a._id - b._id);
 
              log("info", `[bilibili] 直接使用搜索结果中的 ${links.length} 集分集`);
           } else {
@@ -697,6 +762,11 @@ export default class BilibiliSource extends BaseSource {
              }
              // 使用详情接口返回的番剧主封面填充搜索结果未提供的 imageUrl
              if (eps._cover) anime.imageUrl = eps._cover;
+             // 豆瓣链路的条目用季标题补配音版本标注，并保留兄弟季供另一配音季参与候选
+             if (anime.fromDouban) {
+               if (eps._seasonTitle) anime._seasonLabelSource = eps._seasonTitle;
+               if (eps._seasons?.length) anime._seasonSiblings = eps._seasons;
+             }
              links = eps.map((ep, index) => {
                 let linkUrl = ep.link + `?season_id=${anime.mediaId.substring(2)}`;
                 // 传递区域标记
@@ -704,26 +774,25 @@ export default class BilibiliSource extends BaseSource {
                 return {
                     name: `${index + 1}`,
                     url: linkUrl,
-                    title: `【bilibili1】 ${ep.title}`,
-                    _id: parseInt(ep.id, 10) || 0
+                    title: `【bilibili1】 ${ep.title}`
                 };
              });
-
-             // 依据底层数据主键 ep_id 进行时间序列升序排列
-             links.sort((a, b) => a._id - b._id);
+             // 分集顺序沿用 _getPgcEpisodes 按集号排好的顺序
           }
 
           if (links.length === 0) return;
 
           const numericAnimeId = convertToAsciiSum(anime.mediaId);
 
-          // 优先使用tmdb智能标题替换的标题，否则对原标题进行繁转简处理
-          const displayTitle = anime._displayTitle || simplized(anime.title);
+          // 优先使用tmdb智能标题替换的标题，否则对原标题进行繁转简处理；豆瓣链路的条目补配音版本标注
+          const displayTitle = anime.fromDouban && anime._seasonLabelSource
+            ? withDubVersionLabel(anime._displayTitle || simplized(anime.title), anime._seasonLabelSource)
+            : anime._displayTitle || simplized(anime.title);
 
           const transformedAnime = {
             animeId: numericAnimeId,
             bangumiId: anime.mediaId,
-            animeTitle: `${displayTitle}(${anime.year || 'N/A'})【${anime.type}】from bilibili`,
+            animeTitle: `${formatDubVersionTitle(displayTitle)}(${anime.year || 'N/A'})【${anime.type}】from bilibili`,
             type: anime.type,
             typeDescription: anime.type,
             imageUrl: anime.imageUrl,
@@ -737,6 +806,38 @@ export default class BilibiliSource extends BaseSource {
 
           tmpAnimes.push(transformedAnime);
           addAnime({ ...transformedAnime, links }, detailStore);
+
+          // 豆瓣链路的 vendor 可能指向配音季，同一作品的另一配音季一并作为候选，使两个版本都可选
+          if (anime.fromDouban && anime._seasonSiblings?.length && anime._seasonLabelSource) {
+            const selfSeasonId = String(anime.mediaId).replace(/^ss/, '');
+            // 兄弟季的 season_title 与季详情的完整标题不同（「ZZZ(中配)」对「假面骑士ZZZ（中配）」），
+            // 版本比对取当前季在兄弟季列表中的季名，去标注后与其它季名比较
+            const selfSeason = anime._seasonSiblings.find(item => String(item.season_id) === selfSeasonId);
+            const selfSeasonTitle = selfSeason?.season_title || anime._seasonLabelSource;
+            const sibling = anime._seasonSiblings.find(item => String(item.season_id) !== selfSeasonId
+              && sameTitleExceptDubVersion(item.season_title, selfSeasonTitle));
+            if (sibling) {
+              const siblingEps = await this.getEpisodes(`ss${sibling.season_id}`);
+              if (siblingEps.length > 0) {
+                const siblingLinks = siblingEps.map((ep, index) => ({
+                  name: String(index + 1),
+                  url: `${ep.link}?season_id=${sibling.season_id}`,
+                  title: `【bilibili1】 ${ep.title}`
+                }));
+                const siblingAnime = {
+                  ...transformedAnime,
+                  animeId: convertToAsciiSum(`ss${sibling.season_id}`),
+                  bangumiId: `ss${sibling.season_id}`,
+                  // 兄弟季的季名常为系列简称（「ZZZ」），标题以当前条目的去标注标题为基，再叠加该季自己的标注
+                  animeTitle: `${formatDubVersionTitle(withDubVersionLabel(stripDubVersionLabel(displayTitle), sibling.season_title))}(${anime.year || 'N/A'})【${anime.type}】from bilibili`,
+                  aliases: [anime.title, sibling.season_title].filter(Boolean),
+                  episodeCount: siblingLinks.length,
+                };
+                tmpAnimes.push(siblingAnime);
+                addAnime({ ...siblingAnime, links: siblingLinks }, detailStore);
+              }
+            }
+          }
 
           if (globals.animes.length > globals.MAX_ANIMES) {
             removeEarliestAnime();

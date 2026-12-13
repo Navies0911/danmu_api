@@ -2,15 +2,20 @@ import { globals } from '../configs/globals.js';
 import { log } from './log-util.js'
 import { Anime } from "../models/dandan-model.js";
 import { simpleHash } from "./codec-util.js";
-import { loadFavorites, resolveFavoriteForSearchKeyword, saveFavorites } from "./favorite-util.js";
+import { loadFavorites, resolveFavoriteForSearchKeyword, saveFavorites, stripSeasonSuffix, acceptsFavoriteRequest } from "./favorite-util.js";
+import { bumpTraceSequence, getTraceRecords, replaceTraceRecords } from "./pipeline-trace.js";
 let fs, path;
 let nodeModulesPromise;
 async function loadFileCacheModules() {
-  nodeModulesPromise ||= Promise.all([import('fs'), import('path')]).catch(error => {
-    nodeModulesPromise = null;
-    throw error;
-  });
-  [fs, path] = await nodeModulesPromise;
+  if (globalThis.__FORWARD_WIDGET__ === true) {
+    throw new Error('Forward does not support filesystem caches');
+  } else {
+    nodeModulesPromise ||= Promise.all([import('fs'), import('path')]).catch(error => {
+      nodeModulesPromise = null;
+      throw error;
+    });
+    [fs, path] = await nodeModulesPromise;
+  }
 }
 
 // =====================
@@ -159,43 +164,43 @@ function findAnimeByIdInIterator(iterator, idStr, source = null) {
     return fallback;
 }
 
-function* iterateSearchCacheDetails() {
-    const seen = new Set();
-
+function* detailSnapshots() {
     for (const cached of getActiveSearchCacheEntries()) {
-        if (!Array.isArray(cached.details)) {
-            continue;
-        }
-
-        for (const anime of cached.details) {
-            const identityKey = getAnimeIdentityKey(anime);
-            if (identityKey && seen.has(identityKey)) {
-                continue;
-            }
-            if (identityKey) {
-                seen.add(identityKey);
-            }
-            yield anime;
-        }
+        if (Array.isArray(cached.details)) yield cached.details;
     }
 
     // 收藏剧集的详情也纳入解析范围（永久缓存）
     if (globals.favoriteCache instanceof Map) {
         for (const cached of globals.favoriteCache.values()) {
-            if (!Array.isArray(cached.details)) {
-                continue;
-            }
+            if (Array.isArray(cached.details)) yield cached.details;
+        }
+    }
+}
 
-            for (const anime of cached.details) {
-                const identityKey = getAnimeIdentityKey(anime);
-                if (identityKey && seen.has(identityKey)) {
-                    continue;
-                }
-                if (identityKey) {
-                    seen.add(identityKey);
-                }
-                yield anime;
-            }
+export function* relatedAnimeDetails(animes, detailStore) {
+    const anchors = new Set(animes.map(getAnimeIdentityKey).filter(Boolean));
+    const seenSnapshots = new Set(animes);
+    function* siblings(details) {
+        for (const item of details) {
+            if (seenSnapshots.has(item) || !getAnimeIdentityKey(item)) continue;
+            seenSnapshots.add(item);
+            yield item;
+        }
+    }
+    if (detailStore instanceof Map) yield* siblings(detailStore.values());
+    for (const details of detailSnapshots()) {
+        if (details.some(item => anchors.has(getAnimeIdentityKey(item)))) yield* siblings(details);
+    }
+}
+
+function* iterateSearchCacheDetails() {
+    const seen = new Set();
+    for (const details of detailSnapshots()) {
+        for (const anime of details) {
+            const identityKey = getAnimeIdentityKey(anime);
+            if (identityKey && seen.has(identityKey)) continue;
+            if (identityKey) seen.add(identityKey);
+            yield anime;
         }
     }
 }
@@ -290,8 +295,8 @@ export function resolveEpisodeContextById(id, detailStore = null) {
     return null;
 }
 // 检查搜索缓存是否有效（未过期）
-export function isSearchCacheValid(keyword) {
-    if (resolveFavoriteForSearchKeyword(keyword)) {
+export function isSearchCacheValid(keyword, year = null) {
+    if (resolveFavoriteForSearchKeyword(keyword, year)) {
         return true;
     }
 
@@ -314,9 +319,9 @@ export function isSearchCacheValid(keyword) {
 }
 
 // 获取搜索缓存
-export function getSearchCache(keyword, detailsMap = null) {
+export function getSearchCache(keyword, detailsMap = null, year = null) {
     // 收藏剧集永久缓存优先命中（无 TTL、无数量上限）
-    const favorite = resolveFavoriteForSearchKeyword(keyword);
+    const favorite = resolveFavoriteForSearchKeyword(keyword, year);
     if (favorite) {
         const favoriteEntry = favorite.entry;
         log("info", `[cache] Using favorite cache for "${keyword}"`);
@@ -328,7 +333,7 @@ export function getSearchCache(keyword, detailsMap = null) {
         return favoriteEntry.results;
     }
 
-    if (isSearchCacheValid(keyword)) {
+    if (isSearchCacheValid(keyword, year)) {
         log("info", `[cache] Using search cache for "${keyword}"`);
         const cached = globals.searchCache.get(keyword);
 
@@ -341,6 +346,48 @@ export function getSearchCache(keyword, detailsMap = null) {
         return cached.results;
     }
     return null;
+}
+
+export function getExactMatchCache(key, detailsMap, year = null, season = null) {
+    const storedFavorite = globals.favoriteCache.get(key);
+    const favorite = acceptsFavoriteRequest(key, storedFavorite, year, season) ? storedFavorite : null;
+    const entry = favorite || globals.searchCache.get(key);
+    if (!entry || !Array.isArray(entry.results)) return null;
+    if (!favorite && (!Number.isFinite(entry.timestamp) || Date.now() - entry.timestamp > globals.searchCacheMinutes * 60000)) return null;
+    for (const anime of Array.isArray(entry.details) ? entry.details : []) storeAnimeDetail(detailsMap, anime);
+    return { results: entry.results, favorite: Boolean(favorite) };
+}
+
+export function matchSearchCacheKey(title, year, season) {
+    return JSON.stringify(['match', title, year, season]);
+}
+
+export function setMatchSearchCache(title, year, season, results, detailsMap, aliases = []) {
+    const key = matchSearchCacheKey(title, year, season);
+    setSearchCache(key, results, detailsMap);
+    const cached = globals.searchCache.get(key);
+    if (cached) {
+        cached.matchCacheTitle = title;
+        cached.matchCacheAliases = [...new Set(aliases.filter(Boolean))];
+        cached.matchRequestYear = year;
+    }
+}
+
+export function removeRelatedSearchCaches(keyword, { matchOnly = false, searchTitle = null } = {}) {
+    const title = stripSeasonSuffix(keyword);
+    const relatedTitles = new Set([title, searchTitle].filter(Boolean));
+    if (!matchOnly) {
+        for (const cached of globals.searchCache.values()) {
+            if (cached.matchCacheAliases?.includes(title) && cached.matchCacheTitle) relatedTitles.add(cached.matchCacheTitle);
+            if (cached.searchCacheAliases?.includes(title) && cached.searchCacheTitle) relatedTitles.add(cached.searchCacheTitle);
+        }
+    }
+    for (const [key, cached] of globals.searchCache) {
+        if (cached.matchCacheTitle === title || cached.matchCacheAliases?.includes(title)
+            || (!matchOnly && (relatedTitles.has(cached.searchCacheTitle) || cached.searchCacheAliases?.includes(title) || relatedTitles.has(stripSeasonSuffix(key))))) {
+            globals.searchCache.delete(key);
+        }
+    }
 }
 
 // 设置搜索缓存
@@ -859,8 +906,31 @@ export function cleanupExpiredIPs(currentTime) {
 }
 
 export const queryCacheKeys = [
-  'animes', 'episodeIds', 'episodeNum', 'reqRecords', 'lastSelectMap', 'todayReqNum'
+  'animes', 'episodeIds', 'episodeNum', 'reqRecords', 'lastSelectMap', 'todayReqNum', 'pipelineTraces'
 ];
+
+// 请求记录先去重再截断：同一 requestId 只保留最新一条，无 requestId 的记录不参与去重
+function restoreRequestRecords(list) {
+  if (!Array.isArray(list)) return [];
+  const seenIds = new Set();
+  const kept = [];
+  for (let index = list.length - 1; index >= 0 && kept.length < globals.MAX_RECORDS; index--) {
+    const record = list[index];
+    if (!record || typeof record !== 'object' || Array.isArray(record)) continue;
+    const requestId = record.requestId == null ? '' : String(record.requestId);
+    if (requestId) {
+      if (seenIds.has(requestId)) continue;
+      seenIds.add(requestId);
+    }
+    kept.push(record);
+  }
+  return kept.reverse();
+}
+
+// 取待持久化的取值：追踪记录由 pipeline-trace 持有，其余读取全局变量
+export function cacheSnapshotValue(key) {
+  return key === 'pipelineTraces' ? getTraceRecords() : globals[key];
+}
 
 // 业务可以降级到内存；未成功读取的后端在本进程内保持只读，避免覆盖未知快照。
 export function canPersistCacheKey(key, backend) {
@@ -886,7 +956,7 @@ export async function restoreQueryCache(backend, read, hashes, restored = {}, is
       if (raw === null) return { key };
       if (typeof raw !== 'string') throw new Error('响应无效');
       const value = JSON.parse(raw);
-      const valid = ['animes', 'episodeIds', 'reqRecords'].includes(key)
+      const valid = ['animes', 'episodeIds', 'reqRecords', 'pipelineTraces'].includes(key)
         ? Array.isArray(value)
         : ['episodeNum', 'todayReqNum'].includes(key)
           ? Number.isSafeInteger(value) && value >= 0 && (key !== 'episodeNum' || value < Number.MAX_SAFE_INTEGER)
@@ -942,10 +1012,21 @@ export async function restoreQueryCache(backend, read, hashes, restored = {}, is
     const hasData = key === 'lastSelectMap' ? value && Object.keys(value).length > 0
       : key === 'reqRecords' ? value?.length > 0 : value > 0;
     if (!restored[key] && hasData) {
-      globals[key] = key === 'lastSelectMap' ? new Map(Object.entries(value)) : value;
+      globals[key] = key === 'lastSelectMap'
+        ? new Map(Object.entries(value))
+        : key === 'reqRecords'
+          ? restoreRequestRecords(value)
+          : value;
       restored[key] = true;
     }
   }
+  // 追踪记录与请求记录同源恢复，序号由追踪模块接续
+  if (!restored.pipelineTraces && Array.isArray(data.pipelineTraces) && data.pipelineTraces.length > 0) {
+    replaceTraceRecords(data.pipelineTraces);
+    restored.pipelineTraces = true;
+  }
+  // 仅有请求记录时也要抬高序号下限，避免新请求与历史记录指向同一条详情
+  for (const record of globals.reqRecords || []) bumpTraceSequence(record?.requestId);
 }
 
 const backedUpCacheFiles = new Set();
@@ -1075,6 +1156,7 @@ export async function updateLocalCaches({ keys, force = false } = {}) {
       { key: 'episodeIds', value: globals.episodeIds },
       { key: 'episodeNum', value: globals.episodeNum },
       { key: 'reqRecords', value: globals.reqRecords },
+      { key: 'pipelineTraces', value: getTraceRecords() },
       { key: 'lastSelectMap', value: globals.lastSelectMap },
       { key: 'todayReqNum', value: globals.todayReqNum },
       { key: 'favoritesCache', value: globals.favoriteCache }
@@ -1137,4 +1219,64 @@ export async function judgeLocalCacheValid(urlPath, deployPlatform) {
       globals.localCacheValid = false;
     }
   }
+}
+
+export function createRecoveryMatchCache({ now = Date.now, limit = 500 } = {}) {
+  const stores = new WeakMap();
+  const keyFor = ticket => JSON.stringify([ticket.request.title, ticket.request.season, ticket.request.episode, ticket.request.year ?? null, ticket.preferredPlatform || null]);
+  const catalogSnapshot = ticket => [...ticket.searchCache].filter(([key]) =>
+    key === ticket.request.title || key.startsWith(`${ticket.request.title}_S`))
+    .map(([key, entry]) => ({ key, entry, timestamp: entry.timestamp }));
+  const unchanged = (ticket, snapshot) => {
+    const current = catalogSnapshot(ticket);
+    return current.length === snapshot.length && snapshot.every(row => {
+      const entry = ticket.searchCache.get(row.key);
+      return entry === row.entry && entry?.timestamp === row.timestamp;
+    });
+  };
+  const validTicket = (ticket, options) => {
+    const current = options.current(ticket);
+    return current && current.store === ticket.store && current.searchCache === ticket.searchCache && current.signature === ticket.signature
+      && options.generation() === ticket.generation;
+  };
+  return {
+    ticket(input) {
+      let store = stores.get(input.searchCache);
+      if (!store || store.signature !== input.signature || store.generation !== input.generation) {
+        store = { signature: input.signature, generation: input.generation, entries: new Map() };
+        stores.set(input.searchCache, store);
+      }
+      return { ...input, store };
+    },
+    capture(ticket) {
+      return { ...ticket, catalogs: catalogSnapshot(ticket) };
+    },
+    read(ticket, options) {
+      const key = keyFor(ticket);
+      const cached = ticket.store.entries.get(key);
+      if (!cached) return null;
+      const ttl = options.ttlMs();
+      if (!(ttl > 0) || !validTicket(ticket, options) || now() - cached.timestamp >= ttl
+          || !unchanged(ticket, cached.catalogs)
+          || cached.catalogs.some(row => now() - row.timestamp >= ttl)
+          || options.isFavorite(`${ticket.request.title}_S${cached.attempt.recoverySeason}`)
+          || !options.isPlayable(cached.attempt)) {
+        ticket.store.entries.delete(key);
+        return null;
+      }
+      return structuredClone(cached.attempt);
+    },
+    write(ticket, attempt, options) {
+      if (!attempt.recoveryAvailable || !(options.ttlMs() > 0) || !validTicket(ticket, options)
+          || options.isFavorite(`${ticket.request.title}_S${attempt.recoverySeason}`) || !options.isPlayable(attempt)) return;
+      const catalogs = ticket.catalogs;
+      if (!catalogs?.length || !unchanged(ticket, catalogs)) return;
+      const { recoveryData, ...result } = attempt;
+      for (const [key, cached] of ticket.store.entries) {
+        if (now() - cached.timestamp >= options.ttlMs()) ticket.store.entries.delete(key);
+      }
+      ticket.store.entries.set(keyFor(ticket), { timestamp: now(), catalogs, attempt: structuredClone(result) });
+      while (ticket.store.entries.size > limit) ticket.store.entries.delete(ticket.store.entries.keys().next().value);
+    }
+  };
 }

@@ -1,4 +1,11 @@
 import { Envs } from './envs.js';
+import { describeConfigValue, recordConfigAccess, recordConfigEffect } from '../utils/pipeline-trace.js';
+
+const TRAILING_RELEASE_YEAR_PATTERN = /(?:\s*[（(]\s*(?:19|20)\d{2}\s*[)）]|\s*[\[［]\s*(?:19|20)\d{2}\s*[\]］]|\s*【\s*(?:19|20)\d{2}\s*】)\s*$/;
+
+function stripTrailingReleaseYear(value) {
+  return String(value || '').replace(TRAILING_RELEASE_YEAR_PATTERN, '').trim();
+}
 
 /**
  * 全局变量管理模块
@@ -13,7 +20,7 @@ export const Globals = {
   accessedEnvVars: {},
 
   // 静态常量
-  VERSION: '1.21.6',
+  VERSION: '1.22.3',
   MAX_LOGS: 1000, // 日志存储，最多保存 1000 行
   MAX_RECORDS: 100, // 请求记录最大数量
 
@@ -43,6 +50,7 @@ export const Globals = {
   searchCache: new Map(), // 搜索结果缓存，存储格式：{ keyword: { results, timestamp } }
   commentCache: new Map(), // 弹幕缓存，存储格式：{ videoUrl: { comments, timestamp } }
   favoriteCache: new Map(), // 收藏剧集永久缓存，存储格式：{ keyword: { results, details, timestamp } }，无 TTL、无数量上限
+  remoteTitleMappingTable: new Map(), // 远端剧名映射，查询时由本机映射优先兜底
   deployPlatform: '', // 部署平台配置
   currentToken: '', // 标识当前可用token
 
@@ -150,6 +158,63 @@ export const Globals = {
     return targetUrl;
   },
 
+  resolveTitleMapping(title) {
+    const key = String(title ?? '');
+    const localMappings = this.envs?.titleMappingTable;
+    const remoteMappings = this.remoteTitleMappingTable;
+    // 远程映射表仅在配置了地址时才会加载，未配置时不登记该配置项的变换记录
+    const remoteConfigured = Boolean(this.envs?.titleMappingTableUrl);
+    const keys = [key];
+    const withoutYear = stripTrailingReleaseYear(key);
+    if (withoutYear && withoutYear !== key) keys.push(withoutYear);
+
+    // 精确键优先；仅当精确键未命中时才忽略尾部年份重试。
+    for (const candidate of keys) {
+      if (localMappings?.has(candidate)) {
+        const mapped = localMappings.get(candidate);
+        recordConfigEffect('TITLE_MAPPING_TABLE', {
+          label: '本机剧名映射命中', hit: true,
+          before: { title: key, matchedKey: candidate },
+          after: { title: mapped, origin: 'local', localRules: localMappings.size },
+        });
+        if (remoteConfigured) {
+          recordConfigEffect('TITLE_MAPPING_TABLE_URL', {
+            label: '本机规则优先，远程规则未参与', hit: false,
+            before: { title: key, url: describeConfigValue('titleMappingTableUrl', this.envs.titleMappingTableUrl) },
+            after: { title: mapped, origin: 'local' },
+          });
+        }
+        return mapped;
+      }
+      if (remoteMappings?.has(candidate)) {
+        const mapped = remoteMappings.get(candidate);
+        recordConfigEffect('TITLE_MAPPING_TABLE_URL', {
+          label: '远程剧名映射命中', hit: true,
+          before: {
+            title: key,
+            matchedKey: candidate,
+            url: describeConfigValue('titleMappingTableUrl', this.envs?.titleMappingTableUrl),
+          },
+          after: { title: mapped, origin: 'remote', remoteRules: remoteMappings.size },
+        });
+        return mapped;
+      }
+    }
+    recordConfigEffect('TITLE_MAPPING_TABLE', {
+      label: '剧名映射未命中', hit: false,
+      before: { title: key, triedKeys: keys },
+      after: { title: key, localRules: localMappings?.size || 0 },
+    });
+    if (remoteConfigured) {
+      recordConfigEffect('TITLE_MAPPING_TABLE_URL', {
+        label: '远程剧名映射未命中', hit: false,
+        before: { title: key, url: describeConfigValue('titleMappingTableUrl', this.envs.titleMappingTableUrl) },
+        after: { title: key, remoteRules: remoteMappings?.size || 0 },
+      });
+    }
+    return null;
+  },
+
   /**
    * 获取全局配置快照
    * @returns {Object} 当前全局配置
@@ -167,7 +232,10 @@ export const Globals = {
       get(target, prop) {
         // 优先返回 envs 中的属性（保持原有的平铺效果）
         if (prop in self.envs) {
-          return self.envs[prop];
+          const value = self.envs[prop];
+          // 登记本次请求读到的配置项，供「接口详情」展示
+          recordConfigAccess(prop, value);
+          return value;
         }
         // 映射大写常量到小写
         if (prop === 'version') return self.VERSION;

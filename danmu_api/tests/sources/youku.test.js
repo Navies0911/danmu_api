@@ -6,11 +6,42 @@ dotenv.config();
 
 import test from 'node:test';
 import assert from 'node:assert';
-import { Globals } from '../../configs/globals.js';
+import { Globals, globals } from '../../configs/globals.js';
 import { SegmentListResponse } from '../../models/dandan-model.js';
 import YoukuSource from '../../sources/youku.js';
 import { handleRequest } from '../../worker.js';
-import { MockRequest, parseResponse, token, urlPrefix, withMockFetch } from '../helpers/context.js';
+import { MockRequest, parseResponse, token, urlPrefix, withMockFetch, mockJsonResponse, resetSearchState } from '../helpers/context.js';
+
+test('youku 分集标题使用平台集号，跳过集数时与数组索引不同', () => {
+  Globals.init({ LOG_LEVEL: 'error' });
+  const source = new YoukuSource();
+  // 平台跳过第 17 集：第 17 项的 seq 为 18
+  const raw = [
+    { id: 'A', title: '养小蝌蚪记', seq: '16', stage: '16' },
+    { id: 'B', title: '避难训练记', seq: '18', stage: '18' },
+    { id: 'C', title: '拣狗记', seq: '19', stage: '19' },
+  ];
+  const formatted = source._processAndFormatEpisodes(raw, 'anime');
+  assert.equal(formatted[0].title, '第16集 养小蝌蚪记');
+  assert.equal(formatted[1].title, '第18集 避难训练记', '跳集后应使用平台集号而非数组序号');
+  assert.equal(formatted[1].episodeIndex, 2, '数组索引保持原义供排序使用');
+  assert.equal(formatted[1].displayNumber, 18);
+});
+
+test('youku 分集标题在平台集号缺失或为 0 时回退数组序号', () => {
+  const source = new YoukuSource();
+  const formatted = source._processAndFormatEpisodes([
+    { id: 'A', title: '第一集内容', seq: '0', stage: '0' },
+    { id: 'B', title: '第二集内容', seq: undefined, stage: undefined },
+    { id: 'C', title: '第三集内容', seq: '5', stage: '5' },
+  ], 'anime');
+  assert.strictEqual(formatted[0].displayNumber, null, 'seq 为 0 视为未提供平台集号');
+  assert.strictEqual(formatted[1].displayNumber, null, 'seq 缺失视为未提供平台集号');
+  assert.strictEqual(formatted[2].displayNumber, 5, '有效 seq 作为平台集号');
+  assert.match(formatted[0].title, /^第1集/, '平台集号缺失时回退数组序号');
+  assert.match(formatted[1].title, /^第2集/, 'seq 缺失时回退数组序号');
+  assert.match(formatted[2].title, /^第5集/, '平台集号有效时优先使用');
+});
 
 test('youku source falls back to a locally generated cna', async (t) => {
   const youkuUrl = 'https://v.youku.com/v_show/id_XNjQ3ODMyNjU3Mg==.html';
@@ -120,4 +151,50 @@ test('youku source falls back to a locally generated cna', async (t) => {
     assert.equal(body.success, true);
     assert.ok(body.count > 0);
   });
+});
+
+test('youku 豆瓣链路按剧集标题补配音版本标注', async () => {
+  Globals.init({ LOG_LEVEL: 'error' });
+  resetSearchState();
+  const source = new YoukuSource();
+  const videos = [{ id: 'XNjUwMTE2', title: '吃小零食变假面骑士！？', seq: '1', link: 'https://v.youku.com/v_show/id_XNjUwMTE2.html' }];
+
+  await withMockFetch(async (url) => {
+    const target = String(url);
+    if (target.includes('shows/videos.json')) return mockJsonResponse({ total: 1, videos }, target);
+    if (target.includes('shows/show.json')) return mockJsonResponse({ id: 'beffbd20d0e741f2823a', name: '假面骑士加布 中配版' }, target);
+    return mockJsonResponse({}, target);
+  }, async () => {
+    await source.handleAnimes(
+      [{ mediaId: 'beffbd20d0e741f2823a', title: '假面骑士加布', year: 2024, type: '日韩剧', imageUrl: '', fromDouban: true }],
+      '假面骑士加布',
+      []
+    );
+  });
+
+  assert.match(globals.animes[0].animeTitle, /假面骑士加布（国语版）/, '剧集标题的配音标注按归一名称进入 animeTitle');
+});
+
+test('youku 官方源不请求剧集标题', async () => {
+  Globals.init({ LOG_LEVEL: 'error' });
+  resetSearchState();
+  const source = new YoukuSource();
+  const videos = [{ id: 'XNjUwMTE3', title: '第1集', seq: '1', link: 'https://v.youku.com/v_show/id_XNjUwMTE3.html' }];
+  let showRequested = false;
+
+  await withMockFetch(async (url) => {
+    const target = String(url);
+    if (target.includes('shows/videos.json')) return mockJsonResponse({ total: 1, videos }, target);
+    if (target.includes('shows/show.json')) { showRequested = true; return mockJsonResponse({ name: '假面骑士加布 中配版' }, target); }
+    return mockJsonResponse({}, target);
+  }, async () => {
+    await source.handleAnimes(
+      [{ mediaId: 'beffbd20d0e741f2823a', title: '假面骑士加布', year: 2024, type: '日韩剧', imageUrl: '' }],
+      '假面骑士加布',
+      []
+    );
+  });
+
+  assert.equal(showRequested, false, '官方源不额外请求剧集标题');
+  assert.equal(globals.animes[0].animeTitle, '假面骑士加布(2024)【日韩剧】from youku');
 });
