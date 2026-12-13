@@ -2,7 +2,7 @@ import BaseSource from './base.js';
 import { globals } from '../configs/globals.js';
 import { log } from "../utils/log-util.js";
 import { buildQueryString, httpGet, httpPost } from "../utils/http-util.js";
-import { printFirst200Chars, titleMatches, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle } from "../utils/common-util.js";
+import { printFirst200Chars, titleMatches, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle, withDubVersionLabel, formatDubVersionTitle } from "../utils/common-util.js";
 import { md5, convertToAsciiSum } from "../utils/codec-util.js";
 import { generateValidStartDate } from "../utils/time-util.js";
 import { addAnime, removeEarliestAnime } from "../utils/cache-util.js";
@@ -184,6 +184,25 @@ export default class YoukuSource extends BaseSource {
     }
   }
 
+  // 分集接口不返回剧名，剧集 show 详情标题带配音版本标注（如「假面骑士加布 中配版」）；
+  // 豆瓣链路的条目缺少版本标识，只有该链路会额外请求一次
+  async getShowName(showId) {
+    if (!showId) return null;
+    const url = `https://openapi.youku.com/v2/shows/show.json?client_id=53e6cc67237fc59a&package=com.huawei.hwvplayer.youku&show_id=${showId}`;
+    try {
+      const response = await httpGet(url, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
+        }
+      });
+      const data = typeof response?.data === 'string' ? JSON.parse(response.data) : response?.data;
+      return data?.name || null;
+    } catch (error) {
+      log('error', '[youku] 获取剧集标题失败:', error.message);
+      return null;
+    }
+  }
+
   async getEpisodes(id) {
     try {
       log("info", `[youku] 获取分集列表: show_id=${id}`);
@@ -300,18 +319,22 @@ export default class YoukuSource extends BaseSource {
           for (const ep of formattedEps) {
             const fullUrl = ep.link || `https://v.youku.com/v_show/id_${ep.vid}.html`;
             links.push({
-              "name": ep.episodeIndex.toString(),
+              "name": (ep.displayNumber ?? ep.episodeIndex).toString(),
               "url": fullUrl,
               "title": `【youku】 ${ep.title}`
             });
           }
 
           if (links.length > 0) {
+            // 豆瓣链路的条目用剧集标题补配音版本标注，官方源条目标题来自平台搜索，不额外请求
+            const displayTitle = anime.fromDouban
+              ? withDubVersionLabel(anime.title, await this.getShowName(anime.mediaId))
+              : anime.title;
             const numericAnimeId = convertToAsciiSum(anime.mediaId);
             let transformedAnime = {
               animeId: numericAnimeId,
               bangumiId: anime.mediaId,
-              animeTitle: `${anime.title}(${anime.year || 'N/A'})【${anime.type}】from youku`,
+              animeTitle: `${formatDubVersionTitle(displayTitle)}(${anime.year || 'N/A'})【${anime.type}】from youku`,
               type: anime.type,
               typeDescription: anime.type,
               imageUrl: anime.imageUrl,
@@ -349,12 +372,15 @@ export default class YoukuSource extends BaseSource {
     // 格式化分集标题
     const formattedEpisodes = filteredEpisodes.map((ep, index) => {
       const episodeIndex = index + 1;
-      const title = this._formatEpisodeTitle(ep, episodeIndex, mediaType);
+      const officialNumber = /^\d+$/.test(String(ep.seq ?? '')) && Number(ep.seq) > 0 ? Number(ep.seq) : null;
+      const title = this._formatEpisodeTitle(ep, episodeIndex, mediaType, officialNumber);
 
+      // 平台集号与数组索引分开保留：展示与集数比对用平台集号，排序仍用索引
       return {
         vid: ep.id,
         title: title,
         episodeIndex: episodeIndex,
+        displayNumber: officialNumber,
         link: ep.link
       };
     });
@@ -367,9 +393,10 @@ export default class YoukuSource extends BaseSource {
    * @param {Object} ep - 分集对象
    * @param {number} episodeIndex - 分集索引
    * @param {string} mediaType - 媒体类型
+   * @param {number|null} officialNumber - 平台标注的集号，跳过集数时与索引不同
    * @returns {string} 格式化后的标题
    */
-  _formatEpisodeTitle(ep, episodeIndex, mediaType) {
+  _formatEpisodeTitle(ep, episodeIndex, mediaType, officialNumber = null) {
     // 清理 displayName (移除日期前缀)
     let cleanDisplayName = ep.displayName || ep.title;
     const datePattern = /^(?:\d{2,4}-\d{2}-\d{2}|\d{2}-\d{2})\s*(?=(?:第\d+期))|^(?:\d{2,4}-\d{2}-\d{2}|\d{2}-\d{2})\s*:\s*/;
@@ -390,11 +417,11 @@ export default class YoukuSource extends BaseSource {
       }
     }
 
-    // 电视剧/动漫：使用 "第N集" 格式 + 原始标题
+    // 电视剧/动漫：优先用平台集号，跳过集数时数组索引会与官方编号错位
     if (/^第\d+集/.test(cleanDisplayName)) {
       return cleanDisplayName;
     } else {
-      return `第${episodeIndex}集 ${cleanDisplayName}`;
+      return `第${officialNumber ?? episodeIndex}集 ${cleanDisplayName}`;
     }
   }
 

@@ -3,14 +3,416 @@
 
 import test from 'node:test';
 import assert from 'node:assert';
+import { brotliCompressSync } from 'node:zlib';
 import { getSourceByKey } from '../../sources/registry.js';
+import { Globals } from '../../configs/globals.js';
+import { resetSearchState } from '../helpers/context.js';
 import {
   createArgus, createLadon, buildGorgonSeed, transformGorgonSeed, signHongguoRequest,
   createHongguoEpisodeId, parseHongguoEpisodeId, createHongguoSeriesId, parseHongguoSeriesId,
-  isHongguoSeriesId, isHongguoPlayerUrl, parseHongguoPlayerUrl,
+  isHongguoSeriesId, isHongguoPlayerUrl, parseHongguoPlayerUrl, parseHongguoPlaybackHint, HongguoEpisodeUnresolved,
 } from '../../sources/hongguo.js';
+import HongguoSource from '../../sources/hongguo.js';
 
 const hongguoSource = getSourceByKey('hongguo');
+
+test('hongguo empty episode failures are not cached and recover on the next request', async context => {
+  Globals.init({ LOG_LEVEL: 'error' });
+  context.mock.method(console, 'error', () => {});
+  const source = new HongguoSource();
+  let recovered = false;
+  let webCalls = 0;
+  let apiCalls = 0;
+  context.mock.method(globalThis, 'fetch', async () => {
+    webCalls++;
+    if (!recovered) throw new Error('web offline');
+    return new Response('<html></html>');
+  });
+  source.request = async () => {
+    apiCalls++;
+    if (!recovered) throw new Error('api offline');
+    return { data: { video_data: { video_list: [{ vid: '7000000000000000001', vid_index: 1, duration: 60 }] } } };
+  };
+  assert.equal((await source.getEpisodes('fixture')).episodes.length, 0);
+  assert.equal(source.episodeListCache.has('fixture'), false);
+  recovered = true;
+  const details = await source.getEpisodes('fixture');
+  assert.equal(details.episodes.length, 1);
+  assert.equal(details.resolvedCount, 1);
+  assert.equal(await source.getEpisodes('fixture'), details);
+  assert.deepEqual({ webCalls, apiCalls }, { webCalls: 2, apiCalls: 2 });
+});
+
+test('hongguo rejects empty, partial, expired and insufficient episode caches', async context => {
+  Globals.init({ LOG_LEVEL: 'error' });
+  context.mock.method(console, 'error', () => {});
+  const now = 1795946181000;
+  context.mock.method(Date, 'now', () => now);
+  const valid = { index: 1, vid: '7000000000000000001', duration: 60 };
+  const fixtures = [
+    { value: { episodes: [], resolvedCount: 0 } },
+    { value: { episodes: [valid, { vid: '__unresolved__' }], resolvedCount: 1 } },
+    { value: { episodes: [{ vid: '__unresolved__' }], resolvedCount: 1 } },
+    { value: { episodes: [valid], resolvedCount: 0 } },
+    { value: { episodes: [valid], resolvedCount: 1 }, timestamp: now - 5 * 60_000 },
+    { value: { episodes: [valid], resolvedCount: 1 }, timestamp: now + 1 },
+    { value: { episodes: [valid], resolvedCount: 1 }, fallback: 2 },
+  ];
+  context.mock.method(globalThis, 'fetch', async () => new Response('<html></html>'));
+  for (const fixture of fixtures) {
+    const source = new HongguoSource();
+    source.episodeListCache.set('fixture', { timestamp: now, ...fixture });
+    let requests = 0;
+    source.request = async () => { requests++; return { data: {} }; };
+    const result = await source.getEpisodes('fixture', fixture.fallback || 0);
+    assert.equal(requests, 1);
+    assert.equal(result.episodes.length, fixture.fallback || 0);
+    assert.equal(result.resolvedCount, 0);
+    assert.equal(source.episodeListCache.has('fixture'), false);
+  }
+  const source = new HongguoSource();
+  let requests = 0;
+  source.request = async () => {
+    requests++;
+    return { data: { video_data: { episode_cnt: 2, video_list: [{ vid: valid.vid, vid_index: 1, duration: 60 }] } } };
+  };
+  assert.equal((await source.getEpisodes('partial')).resolvedCount, 1);
+  assert.equal(source.episodeListCache.has('partial'), false);
+  await source.getEpisodes('partial');
+  assert.equal(requests, 2);
+});
+
+test('hongguo signed URLs use the selected device identity and Widget transport', async (t) => {
+  const originalWidget = globalThis.Widget;
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    if (originalWidget === undefined) delete globalThis.Widget;
+    else globalThis.Widget = originalWidget;
+  });
+  const source = new HongguoSource();
+  const serverUrl = new URL(source.buildUrl('/novel/player/multi_video_detail/v1/'));
+  assert.equal(serverUrl.searchParams.get('device_id'), '7928471365018246');
+  assert.equal(serverUrl.searchParams.has('iid'), false);
+  assert.equal(serverUrl.searchParams.has('cdid'), false);
+  assert.equal(serverUrl.searchParams.get('version_code'), '72232');
+  assert.equal(serverUrl.searchParams.get('channel'), 'audit');
+  assert.equal(serverUrl.searchParams.get('device_type'), 'audit-windows');
+  globalThis.fetch = async () => assert.fail('Widget request must not use fetch');
+  globalThis.Widget = {http: {post: async (url, body, options) => {
+    assert.doesNotMatch(url, /%2b/i);
+    assert.match(url, /device_id=7928471365018246/);
+    assert.equal(options.headers['accept-encoding'], 'identity');
+    assert.equal(options.headers.cookie, '', 'Rex 系统 Cookie 会污染红果请求，必须显式覆盖为空');
+    const wireUrl = url.replace(/%2b/gi, '+');
+    assert.equal(wireUrl, url);
+    const fixed = {timestamp: 1700000000, headerByte2: 32, headerByte3: 224,
+      ladonRandom: [1, 2, 3, 4], argusRandom: 287454020, argusSignCount: 4};
+    assert.deepStrictEqual(
+      signHongguoRequest(url, {headers: options.headers, ...fixed}),
+      signHongguoRequest(wireUrl, {headers: options.headers, ...fixed}),
+    );
+    assert.equal(body, JSON.stringify({series_id: '7671966197985856536'}));
+    return {statusCode: 200, data: {code: 0, data: {ok: true}}};
+  }}};
+  const result = await source.request('POST', '/novel/player/multi_video_detail/v1/', {
+    body: {series_id: '7671966197985856536'},
+  });
+  assert.equal(result.data.ok, true);
+});
+
+test('hongguo only suppresses cookies for fqnovel Widget requests', async (t) => {
+  const originalWidget = globalThis.Widget;
+  t.after(() => {
+    if (originalWidget === undefined) delete globalThis.Widget;
+    else globalThis.Widget = originalWidget;
+  });
+  const source = new HongguoSource();
+  source.throttle = async () => {};
+  const cookies = {};
+  globalThis.Widget = {http: {
+    post: async (url, body, options) => {
+      cookies.api = options.headers.cookie;
+      return {statusCode: 200, data: {code: 0, data: {ok: true}}};
+    },
+    get: async (url, options) => {
+      cookies.web = options.headers.cookie;
+      return {status: 200, data: {isSuccess: true, data: {items: [], has_more: false}}};
+    },
+  }};
+  await source.request('POST', '/fixture', {body: {series_id: '1'}});
+  await source.fetchWebCommentWindow({
+    seriesId: '1',
+    vid: 'v1_abc',
+    webVid: 'v1_abc',
+    duration: 60,
+  }, 0);
+  assert.equal(cookies.api, '');
+  assert.equal(cookies.web, undefined, '网页站可能需要自己的 ttwid Cookie，不能覆盖');
+});
+
+test('hongguo keeps first-page search results when a later page fails', async (t) => {
+  const originalWidget = globalThis.Widget;
+  t.after(() => {
+    if (originalWidget === undefined) delete globalThis.Widget;
+    else globalThis.Widget = originalWidget;
+  });
+  const source = new HongguoSource();
+  source.throttle = async () => {};
+  let calls = 0;
+  const firstPage = {
+    search_tabs: [{
+      data: [{
+        book_id: '7676706788724460568',
+        search_high_light: {title: {text: '持械入宋：第二季'}},
+        video_data: {episode_cnt: 100, video_detail: {series_title: '持械入宋：第二季'}},
+      }],
+      has_more: true,
+      next_offset: 6,
+      passback: '6',
+      search_id: 'fixture',
+    }],
+  };
+  globalThis.Widget = {http: {get: async () => {
+    if (++calls === 1) return {status: 200, data: JSON.stringify(firstPage)};
+    return {status: 200, data: '', headers: {'content-type': 'application/json'}};
+  }}};
+  assert.deepEqual(await source.search('持械入宋：第二季'), [{
+    seriesId: '7676706788724460568',
+    name: '持械入宋：第二季',
+    episodeCount: 100,
+    score: '',
+    year: null,
+    imageUrl: '',
+  }]);
+});
+
+test('hongguo rotates device identity after an empty response and pins the working one', async (t) => {
+  Globals.init({ LOG_LEVEL: 'error' });
+  const source = new HongguoSource();
+  source.throttle = async () => {};
+  const originalFetch = globalThis.fetch;
+  const deviceIds = [];
+  globalThis.fetch = async (url) => {
+    const deviceId = new URL(String(url)).searchParams.get('device_id');
+    deviceIds.push(deviceId);
+    if (deviceIds.length === 1) {
+      return new Response('', { status: 200, headers: { 'content-type': 'text/plain' } });
+    }
+    return new Response(JSON.stringify({ code: 0, data: { ok: true } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  try {
+    assert.deepEqual(await source.request('GET', '/fixture'), { code: 0, data: { ok: true } });
+    assert.equal(deviceIds.length, 2);
+    assert.notEqual(deviceIds[0], deviceIds[1]);
+    assert.equal(source.preferredDeviceId, deviceIds[1]);
+
+    assert.deepEqual(await source.request('GET', '/fixture'), { code: 0, data: { ok: true } });
+    assert.equal(deviceIds.length, 3);
+    assert.equal(deviceIds[2], deviceIds[1]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('hongguo recovers an empty Widget response through base64 data', async (t) => {
+  const originalWidget = globalThis.Widget;
+  t.after(() => {
+    if (originalWidget === undefined) delete globalThis.Widget;
+    else globalThis.Widget = originalWidget;
+  });
+  const source = new HongguoSource();
+  source.throttle = async () => {};
+  let calls = 0;
+  globalThis.Widget = {http: {get: async (url, options) => {
+    calls++;
+    if (options.base64Data) {
+      return {
+        status: 200,
+        headers: { 'content-type': 'application/json', 'content-length': '26' },
+        data: Buffer.from(JSON.stringify({ code: 0, data: { ok: true } })).toString('base64'),
+      };
+    }
+    return {status: 200, headers: { 'content-type': 'application/json' }, data: ''};
+  }}};
+  assert.deepEqual(await source.request('GET', '/fixture'), {code: 0, data: {ok: true}});
+  assert.equal(calls, 2);
+});
+
+test('hongguo decodes Brotli-compressed base64 Widget data', async (t) => {
+  const originalWidget = globalThis.Widget;
+  t.after(() => {
+    if (originalWidget === undefined) delete globalThis.Widget;
+    else globalThis.Widget = originalWidget;
+  });
+  const source = new HongguoSource();
+  source.throttle = async () => {};
+  const payload = brotliCompressSync(Buffer.from(JSON.stringify({ code: 0, data: { ok: true } })));
+  globalThis.Widget = {http: {get: async (url, options) => {
+    if (options.base64Data) {
+      return {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        data: payload.toString('base64'),
+      };
+    }
+    return {status: 200, headers: { 'content-type': 'application/json' }, data: ''};
+  }}};
+  assert.deepEqual(await source.request('GET', '/fixture'), {code: 0, data: {ok: true}});
+});
+
+test('hongguo rotates device identity on an explicit device rejection', async (t) => {
+  Globals.init({ LOG_LEVEL: 'error' });
+  const source = new HongguoSource();
+  source.throttle = async () => {};
+  const originalFetch = globalThis.fetch;
+  const deviceIds = [];
+  globalThis.fetch = async (url) => {
+    deviceIds.push(new URL(String(url)).searchParams.get('device_id'));
+    if (deviceIds.length === 1) {
+      return new Response(JSON.stringify({ code: 53, message: 'device_id is invalid' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ code: 0, data: { ok: true } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  try {
+    assert.deepEqual(await source.request('GET', '/fixture'), { code: 0, data: { ok: true } });
+    assert.equal(deviceIds.length, 2);
+    assert.equal(new Set(deviceIds).size, 2);
+    assert.equal(source.preferredDeviceId, deviceIds[1]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('hongguo stops after every built-in device identity is rejected', async (t) => {
+  Globals.init({ LOG_LEVEL: 'error' });
+  const source = new HongguoSource();
+  source.throttle = async () => {};
+  const originalFetch = globalThis.fetch;
+  const deviceIds = [];
+  const hosts = [];
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(String(url));
+    deviceIds.push(parsed.searchParams.get('device_id'));
+    hosts.push(parsed.host);
+    return new Response('', { status: 200, headers: { 'content-type': 'text/plain' } });
+  };
+
+  try {
+    await assert.rejects(source.request('GET', '/fixture'), /3 个设备身份、3 条线路均不可用/);
+    assert.equal(deviceIds.length, 3);
+    assert.equal(new Set(deviceIds).size, 3);
+    assert.equal(new Set(hosts).size, 3);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('hongguo validates Rex statusCode instead of silently accepting HTTP failures', () => {
+  assert.throws(() => hongguoSource.parseApiResponse({statusCode: 403, data: {code: 0}}), /HTTP 403/);
+  assert.throws(() => hongguoSource.parseApiResponse({statusCode: 200, data: ''}), /HTTP 200/);
+});
+
+test('hongguo merged collection exposes the real episode count before download', async (t) => {
+  resetSearchState();
+  const previousMergeAll = Globals.envs.hongguoMergeAllEpisodes;
+  Globals.envs.hongguoMergeAllEpisodes = true;
+  t.after(() => {
+    Globals.envs.hongguoMergeAllEpisodes = previousMergeAll;
+    resetSearchState();
+  });
+  t.mock.method(hongguoSource, 'getEpisodes', async () => ({
+    episodes: [
+      { index: 1, vid: 'v1', duration: 30, commentCount: 1 },
+      { index: 2, vid: 'v2', duration: 30, commentCount: 2 },
+      { index: 3, vid: 'v3', duration: 30, commentCount: 3 },
+    ],
+    year: 2026,
+    imageUrl: '',
+  }));
+
+  const detailStore = new Map();
+  const results = await hongguoSource.handleAnimes([
+    { seriesId: 'collection-1', name: '合集测试', episodeCount: 3, year: 2026, imageUrl: '' },
+  ], '合集测试', [], detailStore);
+  assert.equal(results.length, 1);
+  assert.equal(results[0].episodeCount, 3);
+  const detail = [...detailStore.values()][0];
+  assert.equal(detail.episodeCount, 3);
+  assert.equal(detail.links.length, 1);
+  assert.match(detail.links[0].title, /全集（共3集）/);
+});
+
+test('hongguo comment windows reuse pending and completed requests', async (t) => {
+  hongguoSource.commentWindowCache.clear();
+  hongguoSource.pendingCommentWindows.clear();
+  let requests = 0;
+  t.mock.method(hongguoSource, 'request', async () => {
+    requests++;
+    await new Promise(resolve => setTimeout(resolve, 5));
+    return {
+      code: 0,
+      data: {
+        data_list: [],
+        common_list_info: { cursor: '', has_more: false },
+        extra: { next_query_danmaku_list_time: 30000 },
+      },
+    };
+  });
+  const info = { seriesId: 'series-cache', vid: 'vid-cache', duration: 30 };
+  const [first, second] = await Promise.all([
+    hongguoSource.fetchCommentWindow(info, 0, ''),
+    hongguoSource.fetchCommentWindow(info, 0, ''),
+  ]);
+  const third = await hongguoSource.fetchCommentWindow(info, 0, '');
+  assert.equal(requests, 1);
+  assert.deepEqual(first, second);
+  assert.deepEqual(second, third);
+});
+
+test('hongguo collection skips confirmed empty episodes and keeps partial successes', async (t) => {
+  hongguoSource.pendingSeriesDanmu.clear();
+  hongguoSource.seriesDanmuCache.clear();
+  const getEpisodes = t.mock.method(hongguoSource, 'getEpisodes', async () => ({
+    episodes: [
+      { index: 1, vid: 'empty', duration: 30, commentCount: 0 },
+      { index: 2, vid: 'failed', duration: 30, commentCount: 2 },
+      { index: 3, vid: 'success', duration: 30, commentCount: null },
+    ],
+  }));
+  const fetched = [];
+  t.mock.method(hongguoSource, 'getDanmuForEpisode', async (info) => {
+    fetched.push(info.vid);
+    if (info.vid === 'failed') throw new Error('upstream failed');
+    return [{ commentId: 'ok', text: 'success', offsetMs: 5000, diggCount: 0 }];
+  });
+  const comments = await hongguoSource.getSeriesDanmu('series-partial');
+  assert.deepEqual(fetched.sort(), ['failed', 'success']);
+  assert.equal(comments.length, 1);
+  assert.equal(comments[0].offsetMs, 65000);
+  const cachedComments = await hongguoSource.getSeriesDanmu('series-partial');
+  assert.deepEqual(cachedComments, comments);
+  assert.equal(getEpisodes.mock.callCount(), 1);
+  assert.deepEqual(fetched.sort(), ['failed', 'success']);
+  const segments = await hongguoSource.getSeriesDanmuSegments('series-partial');
+  assert.deepEqual(segments.segmentList.map(item => [item.segment_start, item.segment_end]), [
+    [30, 60],
+    [60, 90],
+  ]);
+  assert.equal(segments.duration, 90);
+  assert.equal(getEpisodes.mock.callCount(), 2);
+});
 
 test('GET hongguo danmu segments', async () => {
   const episodeId = 'hongguo:v1:series-1:vid-1:60';
@@ -19,6 +421,124 @@ test('GET hongguo danmu segments', async () => {
   assert.equal(res.duration, 60);
   assert.equal(res.segmentList.length, 2);
   assert.notEqual(res.segmentList[0].url, res.segmentList[1].url);
+});
+
+test('hongguo app search is primary and skips web fallback', async (t) => {
+  const source = new HongguoSource();
+  const request = t.mock.method(source, 'request', async () => ({
+    search_tabs: [{
+      data: [{
+        book_id: '7699120345449499672',
+        video_detail: { series_title: '全员请长假，我反手注销了公司', episode_cnt: 95 },
+        video_data: { create_time: '1792591145' },
+      }],
+      has_more: false,
+    }],
+  }));
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => assert.fail('web fallback must not run when app search succeeds');
+  try {
+    const results = await source.search('逆转');
+    assert.strictEqual(results.length, 1);
+    assert.strictEqual(results[0].seriesId, '7699120345449499672');
+    assert.strictEqual(results[0].name, '全员请长假，我反手注销了公司');
+    assert.strictEqual(results[0].episodeCount, 95);
+    assert.equal(request.mock.callCount(), 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('hongguo web search is a fallback and sends browser headers', async (t) => {
+  const source = new HongguoSource();
+  const appRequest = t.mock.method(source, 'request', async () => ({ search_tabs: [] }));
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, options = {}) => {
+    calls.push({ url: String(url), headers: { ...options.headers } });
+    return {
+      ok: true,
+      status: 200,
+      url: String(url),
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () => JSON.stringify({
+        searchList: [{
+          video_data: {
+            series_id: '7699120345449499672',
+            series_title: '全员请长假，我反手注销了公司',
+            episode_cnt: 95,
+            create_time: '1792591145',
+          },
+        }],
+      }),
+    };
+  };
+
+  try {
+    const results = await source.search('逆转');
+    assert.strictEqual(results.length, 1);
+    assert.strictEqual(results[0].seriesId, '7699120345449499672');
+    assert.strictEqual(results[0].name, '全员请长假，我反手注销了公司');
+    assert.strictEqual(results[0].episodeCount, 95);
+    assert.equal(appRequest.mock.callCount(), 1);
+
+    assert.ok(calls.length > 0);
+    for (const call of calls) {
+      assert.match(call.url, /^https:\/\/hongguoduanju\.com\/api\/search\/result\//);
+      assert.match(call.headers['user-agent'], /^Mozilla\/5\.0/);
+      assert.doesNotMatch(call.headers['user-agent'], /com\.phoenix\.read/);
+      assert.strictEqual(call.headers.referer, 'https://hongguoduanju.com/');
+      assert.strictEqual(call.headers.accept, 'application/json, text/plain, */*');
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('hongguo SSR search fallback sends browser headers for HTML', async (t) => {
+  const source = new HongguoSource();
+  const appRequest = t.mock.method(source, 'request', async () => ({ search_tabs: [] }));
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, options = {}) => {
+    calls.push({ url: String(url), headers: { ...options.headers } });
+    if (String(url).includes('/api/search/result/')) {
+      return {
+        ok: false,
+        status: 403,
+        url: String(url),
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => JSON.stringify({ code: 'search_rejected' }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      url: String(url),
+      headers: new Headers({ 'content-type': 'text/html' }),
+      text: async () => '<script>{"searchList":[{"video_data":{"series_id":"7450384880434678809",' +
+        '"series_title":"逆转","episode_cnt":100,"create_time":"1734677907"}}]}</script>',
+    };
+  };
+
+  try {
+    const results = await source.search('逆转');
+    assert.strictEqual(results.length, 1);
+    assert.strictEqual(results[0].seriesId, '7450384880434678809');
+    assert.strictEqual(calls.length, 2);
+    assert.equal(appRequest.mock.callCount(), 1);
+
+    const fallbackCall = calls[1];
+    assert.match(fallbackCall.url, /^https:\/\/hongguoduanju\.com\/search\//);
+    assert.match(fallbackCall.headers['user-agent'], /^Mozilla\/5\.0/);
+    assert.strictEqual(fallbackCall.headers.referer, 'https://hongguoduanju.com/');
+    assert.strictEqual(
+      fallbackCall.headers.accept,
+      'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 // 以下为红果源的纯函数用例：签名算法、gorgon 种子与剧集/全集 ID 编解码，全部离线。
@@ -147,4 +667,305 @@ test('hongguo parseHongguoPlayerUrl 支持播放页、剧集 ID 与偏移后缀'
   assert.strictEqual(isHongguoPlayerUrl('https://example.com/player/1/2'), false);
   assert.strictEqual(isHongguoPlayerUrl(''), false);
   assert.throws(() => parseHongguoPlayerUrl('https://www.hongguoduanju.com/player/1234'), /无效的红果短剧播放链接/);
+});
+
+test('hongguo parseHongguoPlaybackHint 识别 Rex 原生播放地址', () => {
+  assert.deepStrictEqual(parseHongguoPlaybackHint('hguo:7676706788724460568|2|32'),
+    { seriesId: '7676706788724460568' });
+  assert.deepStrictEqual(parseHongguoPlaybackHint('hongguo:7676706788724460568'),
+    { seriesId: '7676706788724460568' });
+  assert.deepStrictEqual(parseHongguoPlaybackHint('https://hongguoduanju.com/player/1234/5678'),
+    { seriesId: '1234', vid: '5678' });
+  assert.equal(parseHongguoPlaybackHint('https://v.qq.com/x/cover/example.html'), null);
+});
+
+test('hongguo search 优先使用播放链接提示的剧集 ID', async (t) => {
+  const source = new HongguoSource();
+  t.mock.method(source, 'getEpisodes', async (seriesId) => {
+    assert.equal(seriesId, '7676706788724460568');
+    return {
+      episodes: [{ index: 1, vid: '7000000000000000001', duration: 60 }],
+      totalCount: 100,
+      year: 2026,
+      imageUrl: 'https://example.test/cover.jpg',
+    };
+  });
+  const results = await source.search('持械入宋：第二季', { seriesId: '7676706788724460568' });
+  assert.deepStrictEqual(results, [{
+    seriesId: '7676706788724460568',
+    name: '持械入宋：第二季',
+    episodeCount: 100,
+    score: '',
+    year: 2026,
+    imageUrl: 'https://example.test/cover.jpg',
+  }]);
+});
+
+test('hongguo getEpisodes keeps the SSR total when vid_list only contains free episodes', async () => {
+  const originalFetch = globalThis.fetch;
+  const seriesId = '7671966197985856536';
+  const html = `<script>{"seriesDetail":{"episode_cnt":100,"accessible_episode_cnt":5,"series_name":"持械入宋：第一季","series_cover":"https://example.test/cover.jpg","series_episode_info":{"episode_cnt":100,"episode_total_cnt":100,"series_status":1},"vid_list":["7000000000000000001","7000000000000000002","7000000000000000003","7000000000000000004","7000000000000000005"]}}</script>`;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes(`/detail?series_id=${seriesId}`)) {
+      return new Response(html, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (String(url).includes('/novel/player/multi_video_detail/v1/')) {
+      return new Response('', { status: 200 });
+    }
+    throw new Error(`Unexpected Hongguo request: ${url}`);
+  };
+
+  try {
+    const details = await hongguoSource.getEpisodes(seriesId);
+    assert.equal(details.episodes.length, 100);
+    assert.equal(details.episodes[69].index, 70);
+    assert.equal(details.episodes[69].vid, '__unresolved__');
+    assert.equal(details.resolvedCount, 5);
+    assert.equal(details.source, 'ssr');
+  } finally {
+    globalThis.fetch = originalFetch;
+    hongguoSource.episodeListCache.delete(seriesId);
+  }
+});
+
+test('hongguo getEpisodes preserves encrypted SSR v1 vids for the web danmaku API', async () => {
+  const originalFetch = globalThis.fetch;
+  const seriesId = '7671966197985856538';
+  const html = `<script>{"seriesDetail":{"episode_cnt":100,"accessible_episode_cnt":5,"series_name":"持械入宋：第一季","series_cover":"https://example.test/cover.jpg","series_episode_info":{"episode_cnt":100,"episode_total_cnt":100,"series_status":1},"vid_list":["v1_abc","v1_def","v1_ghi","v1_jkl","v1_mno"]}}</script>`;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes(`/detail?series_id=${seriesId}`)) {
+      return new Response(html, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (String(url).includes('/novel/player/multi_video_detail/v1/')) {
+      return new Response('', { status: 200 });
+    }
+    throw new Error(`Unexpected Hongguo request: ${url}`);
+  };
+
+  try {
+    const details = await hongguoSource.getEpisodes(seriesId);
+    assert.equal(details.episodes.length, 100);
+    assert.equal(details.episodes[0].vid, 'v1_abc');
+    assert.equal(details.episodes[0].webVid, 'v1_abc');
+    assert.equal(details.episodes[69].vid, '__unresolved__');
+    assert.equal(details.resolvedCount, 5);
+    assert.equal(details.source, 'ssr');
+  } finally {
+    globalThis.fetch = originalFetch;
+    hongguoSource.episodeListCache.delete(seriesId);
+  }
+});
+
+test('hongguo signed detail uses Widget.http without losing headers or double-encoding the body', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWidget = globalThis.Widget;
+  const seriesId = '7671966197985856539';
+  const html = `<script>{"seriesDetail":{"episode_cnt":100,"accessible_episode_cnt":5,"series_cover":"https://example.test/cover.jpg","series_episode_info":{"episode_cnt":100,"episode_total_cnt":100},"vid_list":["v1_abc","v1_def","v1_ghi","v1_jkl","v1_mno"]}}</script>`;
+  const videoList = Array.from({ length: 100 }, (_, index) => ({
+    vid: `70000000000000${String(index + 1).padStart(5, '0')}`,
+    vid_index: index + 1,
+    duration: index === 69 ? 60 : 90,
+    comment_count: index === 69 ? 1037 : 2,
+  }));
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    assert.doesNotMatch(String(url), /fqnovel/);
+    if (String(url).includes(`/detail?series_id=${seriesId}`)) {
+      return new Response(html, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    throw new Error(`Unexpected fetch request: ${url}`);
+  };
+  globalThis.Widget = {
+    http: {
+      post: async (url, body, options) => {
+        calls.push({ url, body, options });
+        return {
+          status: 200,
+          data: {
+            code: 0,
+            data: {
+              [seriesId]: {
+                video_data: {
+                  episode_cnt: 100,
+                  create_time: '1790000000',
+                  series_cover: 'https://example.test/api-cover.jpg',
+                  video_list: videoList,
+                },
+              },
+            },
+          },
+        };
+      },
+    },
+  };
+
+  try {
+    const details = await hongguoSource.getEpisodes(seriesId);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].url, /multi_video_detail/);
+    assert.equal(typeof calls[0].body, 'string');
+    const parsedBody = JSON.parse(calls[0].body);
+    assert.equal(parsedBody.series_id, seriesId);
+    assert.equal(calls[0].body, JSON.stringify(parsedBody), 'request body must stay as one raw JSON string');
+    for (const header of ['x-ss-stub', 'X-Argus', 'X-Gorgon', 'X-Khronos', 'X-Ladon']) {
+      assert.ok(calls[0].options.headers[header], `${header} must be forwarded to Widget.http`);
+    }
+    assert.equal(details.episodes.length, 100);
+    assert.equal(details.episodes[0].vid, videoList[0].vid);
+    assert.equal(details.episodes[0].webVid, 'v1_abc');
+    assert.equal(details.episodes[69].vid, '7000000000000000070');
+    assert.equal(details.episodes[69].duration, 60);
+    assert.equal(details.episodes[69].commentCount, 1037);
+    assert.equal(details.resolvedCount, 100);
+    assert.equal(details.source, 'api');
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalWidget === undefined) delete globalThis.Widget;
+    else globalThis.Widget = originalWidget;
+    hongguoSource.episodeListCache.delete(seriesId);
+  }
+});
+
+test('hongguo v1 web tokens fetch, paginate, and dedupe PC danmaku', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWidget = globalThis.Widget;
+  const seriesId = '7671966197985856540';
+  const webVid = 'v1_web-token';
+  const requests = [];
+  globalThis.fetch = async (url) => {
+    throw new Error(`Unexpected fetch request: ${url}`);
+  };
+  globalThis.Widget = {
+    http: {
+      get: async (url) => {
+        const parsed = new URL(url);
+        const startTime = Number(parsed.searchParams.get('start_time'));
+        requests.push({
+          itemId: parsed.searchParams.get('item_id'),
+          startTime,
+          offset: parsed.searchParams.get('offset'),
+        });
+        const items = startTime === 0
+          ? [
+              { id: 'c1', offset_time_ms: '500', content: '网页弹幕一' },
+              { id: 'c2', offset_time_ms: '1500', content: '网页弹幕二' },
+              { id: 'c2', offset_time_ms: '1500', content: '网页弹幕二' },
+            ]
+          : [{ id: 'c3', offset_time_ms: '31000', content: '网页弹幕三' }];
+        return {
+          status: 200,
+          data: {
+            isSuccess: true,
+            data: {
+              items,
+              has_more: true,
+              next_offset: 0,
+              next_query_time_ms: startTime === 0 ? '30000' : '60000',
+            },
+          },
+        };
+      },
+    },
+  };
+
+  try {
+    hongguoSource.commentWindowCache.clear();
+    hongguoSource.pendingCommentWindows.clear();
+    hongguoSource.durationCache.clear();
+    hongguoSource.lastDanmu = [];
+    const episodeId = createHongguoEpisodeId(seriesId, webVid, 60);
+    const comments = await hongguoSource.getEpisodeDanmu(episodeId);
+    assert.deepStrictEqual(comments.map(item => [item.commentId, item.offsetMs, item.text]), [
+      ['c1', 500, '网页弹幕一'],
+      ['c2', 1500, '网页弹幕二'],
+      ['c3', 31000, '网页弹幕三'],
+    ]);
+    assert.deepStrictEqual(requests, [
+      { itemId: webVid, startTime: 0, offset: '0' },
+      { itemId: webVid, startTime: 30, offset: '0' },
+    ]);
+
+    const segments = await hongguoSource.getEpisodeDanmuSegments(episodeId);
+    assert.equal(segments.duration, 60);
+    assert.deepStrictEqual(segments.segmentList.map(item => [item.segment_start, item.segment_end]), [
+      [0, 30],
+      [30, 60],
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalWidget === undefined) delete globalThis.Widget;
+    else globalThis.Widget = originalWidget;
+    hongguoSource.commentWindowCache.clear();
+    hongguoSource.pendingCommentWindows.clear();
+    hongguoSource.durationCache.clear();
+  }
+});
+
+test('hongguo unresolved episodes raise a named error with series context', async () => {
+  hongguoSource.episodeListCache.clear();
+  const seriesId = '7671966197985856541';
+  const episodeId = createHongguoEpisodeId(seriesId, '__unresolved__', 0);
+  await assert.rejects(
+    () => hongguoSource.getEpisodeDanmuSegments(episodeId),
+    (error) => {
+      assert.ok(error instanceof HongguoEpisodeUnresolved);
+      assert.equal(error.seriesId, seriesId);
+      return /视频ID未解析/.test(error.message);
+    },
+  );
+});
+
+test('hongguo getEpisodes merges the signed API video list with SSR metadata', async () => {
+  const originalFetch = globalThis.fetch;
+  const seriesId = '7671966197985856537';
+  const html = `<script>{"seriesDetail":{"episode_cnt":100,"accessible_episode_cnt":5,"series_name":"持械入宋：第一季","series_cover":"https://example.test/cover.jpg","series_episode_info":{"episode_cnt":100,"episode_total_cnt":100,"series_status":1},"vid_list":["v1_abc","v1_def","v1_ghi","v1_jkl","v1_mno"]}}</script>`;
+  const videoList = Array.from({ length: 100 }, (_, index) => ({
+    vid: `70000000000000${String(index + 1).padStart(5, '0')}`,
+    vid_index: index + 1,
+    duration: 60,
+    comment_count: index === 69 ? 1037 : 1,
+  }));
+  globalThis.fetch = async (url) => {
+    if (String(url).includes(`/detail?series_id=${seriesId}`)) {
+      return new Response(html, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (String(url).includes('/novel/player/multi_video_detail/v1/')) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          [seriesId]: {
+            video_data: {
+              episode_cnt: 100,
+              create_time: '1790000000',
+              series_cover: 'https://example.test/api-cover.jpg',
+              video_list: videoList,
+            },
+          },
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    throw new Error(`Unexpected Hongguo request: ${url}`);
+  };
+
+  try {
+    const details = await hongguoSource.getEpisodes(seriesId);
+    assert.equal(details.episodes.length, 100);
+    assert.equal(details.episodes[0].vid, '7000000000000000001', 'signed API vid takes precedence over SSR placeholder vid');
+    assert.equal(details.episodes[0].duration, 60);
+    assert.deepStrictEqual(details.episodes[69], {
+      index: 70,
+      vid: '7000000000000000070',
+      webVid: '',
+      title: '',
+      duration: 60,
+      commentCount: 1037,
+      imageUrl: '',
+      verified: true,
+    });
+    assert.equal(details.resolvedCount, 100);
+    assert.equal(details.source, 'api');
+  } finally {
+    globalThis.fetch = originalFetch;
+    hongguoSource.episodeListCache.delete(seriesId);
+  }
 });

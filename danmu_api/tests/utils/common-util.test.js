@@ -1,5 +1,5 @@
 // 通用工具：季号标记识别
-// 由原单文件测试 worker.test.js 机械拆分而来，用例名与断言未做改动。
+// 由原单文件测试 worker.test.js 机械拆分而来；季号解析与组合解析用例覆盖剥去年份的完整标题。
 // 追加部分为标题/集数解析、标题匹配与平台顺序的离线回归用例。
 
 import dotenv from 'dotenv';
@@ -13,7 +13,8 @@ import {
   extractSeasonNumberFromAnimeTitle, extractYear, convertChineseNumber, parseFileName,
   createDynamicPlatformOrder, sanitizeSearchKeyword, stripNonTitleChars, strictTitleMatch,
   getExplicitSeasonNumber, titleMatches, extractEpisodeNumberFromTitle, extractAnimeInfo,
-  extractEpisodeTitle, extractAnimeTitle, printFirst200Chars, normalizeTitleForMatch,
+  extractEpisodeTitle, extractAnimeTitle, printFirst200Chars, normalizeTitleForMatch, titleDecisionMeta,
+  extractDubVersionLabel, withDubVersionLabel, LANGUAGE_VERSION_REGEX, stripDubVersionLabel, formatDubVersionTitle, getDubVersionLabel,
 } from '../../utils/common-util.js';
 
 test('season extraction recognizes season markers', () => {
@@ -30,6 +31,25 @@ test('season extraction recognizes season markers', () => {
   assert.equal(extractSeasonNumberFromAnimeTitle('无职转生Ⅲ ～到了异世界就拿出真本事～').season, 3);
   assert.equal(extractSeasonNumberFromAnimeTitle('OVERLORD Ⅳ').season, 4);
   assert.equal(extractSeasonNumberFromAnimeTitle('约会大作战Ⅴ').season, 5);
+  assert.deepStrictEqual(extractSeasonNumberFromAnimeTitle('进击的巨人 OVA'), {
+    season: 0, baseTitle: '进击的巨人', fullTitle: '进击的巨人OVA',
+  });
+  assert.deepStrictEqual(extractSeasonNumberFromAnimeTitle('Show OVA'), {
+    season: 0, baseTitle: 'Show', fullTitle: 'ShowOVA',
+  });
+  assert.equal(extractSeasonNumberFromAnimeTitle('Show OAD').season, 0);
+  assert.equal(extractSeasonNumberFromAnimeTitle('Show SP').season, 0);
+  assert.equal(extractSeasonNumberFromAnimeTitle('Show Special').season, 0);
+  assert.equal(extractSeasonNumberFromAnimeTitle('进击的巨人 特别篇').season, 0);
+  assert.deepStrictEqual(extractSeasonNumberFromAnimeTitle('进击的巨人(2013)【OVA】from dandan'), {
+    season: 0, baseTitle: '进击的巨人', fullTitle: '进击的巨人',
+  });
+  assert.equal(extractSeasonNumberFromAnimeTitle('Show(2020)【特别篇】from local').season, 0);
+  assert.deepStrictEqual(extractSeasonNumberFromAnimeTitle('Show OVA 2'), {
+    season: 0, baseTitle: 'Show', fullTitle: 'ShowOVA2',
+  });
+  assert.equal(extractSeasonNumberFromAnimeTitle('Show 特别篇 2').season, 0);
+  assert.equal(extractSeasonNumberFromAnimeTitle('NOVA').season, null);
 
   // 拉丁字母形式的罗马数字与英文缩写无法区分，不参与季号识别
   assert.equal(extractSeasonNumberFromAnimeTitle('机动战士V高达').season, null);
@@ -37,6 +57,25 @@ test('season extraction recognizes season markers', () => {
 
   // 季号剥离后余下部分作为 baseTitle
   assert.equal(extractSeasonNumberFromAnimeTitle('無職転生Ⅲ ～異世界行ったら本気だす～').baseTitle, '無職転生異世界行ったら本気だす');
+
+  // 完整标题剥去年份后保留季号与片名尾数，供按完整片名参与匹配
+  assert.deepStrictEqual(extractSeasonNumberFromAnimeTitle('钢铁侠2(2010)【电影】from bilibili'), {
+    season: 2, baseTitle: '钢铁侠', fullTitle: '钢铁侠2',
+  });
+  assert.equal(extractSeasonNumberFromAnimeTitle('无职转生 第三季').fullTitle, '无职转生第三季');
+  assert.equal(extractSeasonNumberFromAnimeTitle('咒术回战 S2').fullTitle, '咒术回战S2');
+  assert.equal(extractSeasonNumberFromAnimeTitle('赛马娘2').fullTitle, '赛马娘2');
+  assert.equal(extractSeasonNumberFromAnimeTitle('OVERLORD Ⅳ').fullTitle, 'OVERLORDⅣ');
+  assert.equal(extractSeasonNumberFromAnimeTitle('').fullTitle, null);
+});
+
+test('common-util extractSeasonNumberFromAnimeTitle 尾部全零数字不识别为季号', () => {
+  // 尾部「00」属于作品名的一部分（如「机动战士高达00」），parseInt 为 0 时不视为季号且保留完整标题
+  assert.deepStrictEqual(extractSeasonNumberFromAnimeTitle('机动战士高达00'), {
+    season: null, baseTitle: '机动战士高达00', fullTitle: '机动战士高达00',
+  });
+  // 尾部多位数字（如「0079」）不构成 1-2 位季号，标题同样保持完整
+  assert.strictEqual(extractSeasonNumberFromAnimeTitle('机动战士高达0079').season, null);
 });
 
 // 静默日志级别：仅在断言日志缓冲的用例里临时改成 info
@@ -95,6 +134,14 @@ test('common-util extractEpisodeNumberFromTitle 覆盖 第N集/EPN/纯数字', (
   assert.strictEqual(extractEpisodeNumberFromTitle('第12回'), 12);
   assert.strictEqual(extractEpisodeNumberFromTitle('EP05'), 5);
   assert.strictEqual(extractEpisodeNumberFromTitle('S01E07'), 7);
+  assert.strictEqual(extractEpisodeNumberFromTitle('【qq】 吞噬星空_86'), 86);
+  assert.strictEqual(extractEpisodeNumberFromTitle('一念永恒.59'), 59);
+  assert.strictEqual(extractEpisodeNumberFromTitle('BLEACH-06'), 6);
+  assert.strictEqual(extractEpisodeNumberFromTitle('海贼王_1000'), 1000);
+  assert.strictEqual(extractEpisodeNumberFromTitle(' 1000 '), 1000);
+  assert.strictEqual(extractEpisodeNumberFromTitle('Show.5.1'), null, '版本号尾段不算集号');
+  assert.strictEqual(extractEpisodeNumberFromTitle('Show.2.0'), null, '版本号尾段不算集号');
+  assert.strictEqual(extractEpisodeNumberFromTitle('2024-01'), null, '日期尾段不算集号');
   assert.strictEqual(extractEpisodeNumberFromTitle(' 3 '), 3, '首尾空白的裸数字按集号');
   assert.strictEqual(extractEpisodeNumberFromTitle('第2季'), null, '季号不算集号');
   assert.strictEqual(extractEpisodeNumberFromTitle('无集号信息'), null);
@@ -109,18 +156,22 @@ test('common-util extractAnimeTitle/extractEpisodeTitle/extractAnimeInfo 组合�
   assert.strictEqual(extractEpisodeTitle('【】'), '', '空方括号返回空串');
 
   assert.deepStrictEqual(extractAnimeInfo('剧名 第二季', '【qq】 第3集'),
-    { baseTitle: '剧名', season: 2, episode: 3 });
+    { baseTitle: '剧名', fullTitle: '剧名第二季', season: 2, episode: 3 });
   assert.deepStrictEqual(extractAnimeInfo('剧名(2024)', 'EP12'),
-    { baseTitle: '剧名', season: null, episode: 12 });
+    { baseTitle: '剧名', fullTitle: '剧名', season: null, episode: 12 });
 });
 
 test('common-util getExplicitSeasonNumber 只认显式季标记', () => {
   for (const [input, expected] of [
     ['第2季', 2], ['第三期', 3], ['S02', 2], ['Season 3', 3], ['Part 4', 4], ['第十二部', 12],
+    ['进击的巨人 OVA', 0], ['进击的巨人 特别篇', 0], ['进击的巨人 番外篇', 0],
+    ['Show OVA(2013)【OVA】from dandan', 0], ['Show Special', 0],
+    ['Show(2013)【OVA】from dandan', 0], ['Show(2013)【SP】from local', 0],
+    ['Show OVA 2', 0], ['Show 特别篇 2', 0],
   ]) {
     assert.strictEqual(getExplicitSeasonNumber(input), expected, `${input} → ${expected}`);
   }
-  for (const input of ['剧名', '第2集', '', null]) {
+  for (const input of ['剧名', '第2集', 'NOVA', '', null]) {
     assert.strictEqual(getExplicitSeasonNumber(input), null, `${input} 不应识别出季号`);
   }
 });
@@ -131,6 +182,20 @@ test('common-util strictTitleMatch 完全/头部匹配放行，非季号后缀�
   assert.strictEqual(strictTitleMatch('無職轉生', '无职转生'), true, '繁简归一后相同');
   assert.strictEqual(strictTitleMatch('无职转生 第二季', '无职转生'), true, '季号后缀允许通过');
   assert.strictEqual(strictTitleMatch('无职转生 S02', '无职转生'), true, 'S 季号后缀允许通过');
+  assert.strictEqual(strictTitleMatch('进击的巨人 OVA', '进击的巨人', 0), true, '特别篇标题匹配 S00');
+  assert.strictEqual(strictTitleMatch('Show OVA(2013)【OVA】from dandan', 'Show', 0), true, '英文 OVA 与带来源标签的标题匹配 S00');
+  assert.strictEqual(strictTitleMatch('进击的巨人(2013)【OVA】from dandan', '进击的巨人', 0), true, '年份后的 OVA 类型标签仍匹配 S00');
+  assert.strictEqual(strictTitleMatch('Show(2020)【OVA】from tencent', 'Show OVA', 0), true, '文件标题带 OVA 时可按基础剧名匹配类型标签候选');
+  assert.strictEqual(strictTitleMatch('Show Other OVA(2020)【OVA】from tencent', 'Show OVA', 0), false, '基础剧名不同不能因同为 OVA 而命中');
+  assert.strictEqual(strictTitleMatch('进击的巨人(2013)【OVA】from dandan', '进击的巨人', 1), false, 'OVA 类型标签不能混入普通季');
+  assert.strictEqual(strictTitleMatch('Show OVA 2', 'Show', 0), true, 'OVA 续作序号仍属于 S00');
+  assert.strictEqual(strictTitleMatch('无职转生 第二季', '无职转生 第二季', 1), false, '完整标题也不能绕过季号不一致校验');
+  assert.strictEqual(strictTitleMatch('Show Other OVA', 'Show', 0), false, '特别篇前缀之间不能夹带额外标题');
+  assert.strictEqual(strictTitleMatch('进击的巨人', '进击的巨人', 0), false, '普通标题不能冒充 S00');
+  assert.strictEqual(strictTitleMatch('Show Spanish', 'Show'), false, 'SP 前缀不能当作特别篇后缀');
+  assert.strictEqual(strictTitleMatch('Show Spark', 'Show'), false, 'SP 前缀不能当作特别篇后缀');
+  assert.strictEqual(strictTitleMatch('Show Oval', 'Show'), false, 'OVA 前缀不能当作特别篇后缀');
+  assert.strictEqual(strictTitleMatch('Show Specialized Unit', 'Show'), false, 'Special 前缀不能当作特别篇后缀');
   assert.strictEqual(strictTitleMatch('无职转生 到了异世界', '无职转生'), false, '非季号后缀不放行');
   assert.strictEqual(strictTitleMatch('某某无职转生', '无职转生'), false, '非头部匹配不放行');
   assert.strictEqual(strictTitleMatch('', '无职转生'), false);
@@ -142,6 +207,12 @@ test('common-util titleMatches 宽松模式按归一化包含匹配，严格模�
   assert.strictEqual(titleMatches('无职转生', '无职转生'), true);
   assert.strictEqual(titleMatches('無職轉生 ～到了異世界～', '无职转生'), true, '繁简与符号差异不影响命中');
   assert.strictEqual(titleMatches('间谍过家家 第一季', '间谍过家家'), true, '源标题带季号仍命中');
+  assert.strictEqual(titleMatches('进击的巨人 OVA', '进击的巨人', 0), true, '特别篇候选匹配 S00');
+  assert.strictEqual(titleMatches('Show OVA(2013)【OVA】from dandan', 'Show', 0), true, '英文 OVA 带来源标签匹配 S00');
+  assert.strictEqual(titleMatches('Show(2013)【OVA】from dandan', 'Show', 0, true), true, '年份后的类型标签可识别 S00');
+  assert.strictEqual(titleMatches('Show(2013)【OVA】from dandan', 'Show OVA', 0, true), true, '文件名带 OVA 时可用基础剧名匹配');
+  assert.strictEqual(titleMatches('Show Other OVA(2013)【OVA】from dandan', 'Show', 0), false, '前缀相同的另一部特别篇不能匹配 S00');
+  assert.strictEqual(titleMatches('进击的巨人', '进击的巨人', 0), false, '普通第一季不能混入 S00');
   assert.strictEqual(titleMatches('某某无职转生', '无职转生'), true, '宽松模式允许包含匹配');
   assert.strictEqual(titleMatches('无职转生', '进击的巨人'), false);
   assert.strictEqual(titleMatches(null, '无职转生'), false);
@@ -196,4 +267,152 @@ test('common-util printFirst200Chars 截断到 200 字符并写入日志缓冲',
   Globals.getConfig().logBuffer.length = 0;
   printFirst200Chars('静默');
   assert.strictEqual(Globals.getConfig().logBuffer.length, 0, 'error 级别下 info 日志不写缓冲');
+});
+
+test('common-util titleDecisionMeta 按严格模式给出判定记录名', () => {
+  Globals.init({ LOG_LEVEL: 'error', STRICT_TITLE_MATCH: 'false' });
+  assert.deepEqual(titleDecisionMeta(), {
+    config: null, label: '默认标题匹配（包含 / 相似度）', mode: '包含匹配 + 相似度（阈值 0.8）',
+  });
+  Globals.init({ LOG_LEVEL: 'error', STRICT_TITLE_MATCH: 'true' });
+  assert.equal(titleDecisionMeta().config, 'STRICT_TITLE_MATCH');
+  assert.equal(titleDecisionMeta().label, '严格标题匹配');
+  // 偏好记录等场景传 forceNonStrict，沿用默认规则名
+  assert.equal(titleDecisionMeta({ forceNonStrict: true }).label, '默认标题匹配（包含 / 相似度）');
+  Globals.init({ LOG_LEVEL: 'error' });
+});
+
+test('common-util 从标题提取配音版本标识', () => {
+  assert.equal(extractDubVersionLabel('假面骑士ZZZ（中配）'), '中配');
+  assert.equal(extractDubVersionLabel('假面骑士ZZZ 普通话 第1集 开始'), '普通话');
+  assert.equal(extractDubVersionLabel('假面骑士加布[日语版] 第01话'), '日语版');
+  assert.equal(extractDubVersionLabel('假面骑士加布 中配版'), '中配版');
+  assert.equal(extractDubVersionLabel('GAVV加布 第1集'), null, '无标注时返回 null');
+  assert.equal(extractDubVersionLabel(undefined), null, '空值不抛错');
+});
+
+test('common-util 仅在平台标注且标题未标注时补版本标识', () => {
+  assert.equal(withDubVersionLabel('假面骑士ZZZ', '假面骑士ZZZ（中配）'), '假面骑士ZZZ（中配）');
+  assert.equal(withDubVersionLabel('假面骑士加布', '假面骑士加布 中配版'), '假面骑士加布（中配版）');
+  // 腾讯把多语言版本写在集标题的方括号里
+  assert.equal(withDubVersionLabel('假面骑士ZZZ', '假面骑士ZZZ[日语版] 第01话'), '假面骑士ZZZ（日语版）');
+  // 标题已带标注时保留原标题，避免叠加两个版本
+  assert.equal(withDubVersionLabel('假面骑士ZZZ（中配）', '假面骑士ZZZ（普通话）'), '假面骑士ZZZ（中配）');
+  // 平台侧无标注时无法判定版本，标题保持原样
+  assert.equal(withDubVersionLabel('假面骑士加布', '假面骑士加布 第1集'), '假面骑士加布');
+  assert.equal(withDubVersionLabel('假面骑士加布', null), '假面骑士加布');
+});
+
+test('common-util 完整版本词表识别站点配音版本名', () => {
+  // bangumi-data 的 comment 字段用这些词标注站点版本，含字幕与裸语种名
+  for (const name of ['中配', '国语', '普通话', '粤语', '台配', '港配', '字幕', '日语', '日配', '原版', '原声']) {
+    assert.equal(LANGUAGE_VERSION_REGEX.test(name), true, `${name} 应识别为版本名`);
+  }
+  assert.equal(LANGUAGE_VERSION_REGEX.test('假面骑士'), false, '普通标题不应命中');
+  // 标注词表不把字幕与裸语种当配音版本，避免剧情标题误判
+  assert.equal(extractDubVersionLabel('中字字幕版'), null);
+  assert.equal(extractDubVersionLabel('日语课 第1集'), null);
+});
+
+test('common-util 去除配音版本标注', () => {
+  assert.equal(stripDubVersionLabel('假面骑士ZZZ（中配）'), '假面骑士ZZZ');
+  assert.equal(stripDubVersionLabel('假面骑士ZZZ 中配版'), '假面骑士ZZZ');
+  assert.equal(stripDubVersionLabel('假面骑士ZZZ'), '假面骑士ZZZ', '未标注时原样返回');
+});
+
+test('common-util 统一配音版本标识为全角括号加版本名', () => {
+  const cases = [
+    // 各源既有写法统一为「（国语版）」
+    ['假面骑士ZZZ（中配）', '假面骑士ZZZ（国语版）'],
+    ['假面骑士ZZZ 中配', '假面骑士ZZZ（国语版）'],
+    ['假面骑士加布 中配版', '假面骑士加布（国语版）'],
+    ['假面骑士ZZZ 普通话', '假面骑士ZZZ（国语版）'],
+    ['假面骑士ZZZ（国语）', '假面骑士ZZZ（国语版）'],
+    ['某剧 国配版', '某剧（国语版）'],
+    ['某剧（国配）', '某剧（国语版）'],
+    // 粤配与港澳台地区标签同时出现时，版本标识归到末尾
+    ['间谍过家家 粤配版', '间谍过家家（粤语版）'],
+    ['间谍过家家 粵配版（港澳台）', '间谍过家家（港澳台）（粤语版）'],
+    ['某剧（粤语）', '某剧（粤语版）'],
+    // 日语是语言标识，日语版与日配都归为日语
+    ['某剧[日语版]', '某剧（日语版）'],
+    ['某剧[日配版]', '某剧（日语版）'],
+    // 原始音轨只去掉标识，不追加版本名
+    ['某剧（原声）', '某剧'],
+    ['某剧 原版', '某剧'],
+    // 已统一标题重复格式化不变
+    ['某剧（国语版）', '某剧（国语版）'],
+    ['某剧（港澳台）（国语版）', '某剧（港澳台）（国语版）'],
+    // 正文中的同名文字与括号内有其它内容时不改写
+    ['来自杀手的预告', '来自杀手的预告'],
+    ['国语课堂 第1集', '国语课堂 第1集'],
+    ['某剧（国语课堂）', '某剧（国语课堂）'],
+    ['某剧（国语配音完整版）', '某剧（国语配音完整版）'],
+    ['某剧（粤语方言纪录片）', '某剧（粤语方言纪录片）'],
+    ['假面骑士加布', '假面骑士加布'],
+    ['某剧 第1集', '某剧 第1集'],
+  ];
+  for (const [input, expected] of cases) {
+    assert.equal(formatDubVersionTitle(input), expected, input);
+    assert.equal(formatDubVersionTitle(input), formatDubVersionTitle(formatDubVersionTitle(input)), `${input} 应幂等`);
+  }
+});
+
+test('common-util 配音版本归一与原合并判定一致', () => {
+  // 合并判定的标签只含配音语言，原始音轨与字幕不构成配音版本
+  const cases = [
+    ['某剧（中配）', '国语'], ['某剧 普通话', '国语'], ['某剧（国语）', '国语'],
+    // 「国配」只在展示层归为国语，合并判定沿用既有词表，不新增识别
+    ['某剧 国配', null],
+    ['某剧（粤配）', '粤语'], ['某剧（港配）', '粤语'], ['某剧（粤语）', '粤语'],
+    ['某剧（台配）', '台配'],
+    ['某剧（日配）', '日语'], ['某剧（日语配音）', '日语'],
+    // 「日语版」是语言标识，只在展示层归为日语；合并判定的词表保持既有范围
+    ['某剧（日语版）', null],
+    ['某剧（原版）', null], ['某剧 原声', null], ['某剧（字幕）', null], ['假面骑士加布', null],
+  ];
+  for (const [input, expected] of cases) {
+    assert.equal(getDubVersionLabel(input), expected, input);
+  }
+});
+
+test('common-util 归一不误改歧义标题', () => {
+  const cases = [
+    // 繁体写法同样归一
+    ['某剧（国語）', '某剧（国语版）'],
+    ['某剧（粤語版）', '某剧（粤语版）'],
+    // 版本词带「配音」后缀
+    ['某剧（普通话配音）', '某剧（国语版）'],
+    ['某剧 普通话配音', '某剧（国语版）'],
+    ['某剧（粤语配音）', '某剧（粤语版）'],
+    // 括号内含其它说明或歧义词时不改写
+    ['某剧（中日双语）', '某剧（中日双语）'],
+    ['某剧（日语字幕）', '某剧（日语字幕）'],
+    ['某剧（台配国语）', '某剧（台配国语）'],
+    ['某剧（国配完整版）', '某剧（国配完整版）'],
+    ['某剧（国语课堂）', '某剧（国语课堂）'],
+    // 原始音轨只去掉标识
+    ['某剧（原声版）', '某剧'],
+    // 版本词不在括号内或末尾时不改写
+    ['某剧 原声 第1集', '某剧 原声 第1集'],
+    ['某剧 粤语 第1集', '某剧 粤语 第1集'],
+    // 多个版本标识叠加时取首个，其余标识一并去掉
+    ['某剧（普通话版）（粤语版）', '某剧（国语版）'],
+    ['某剧[中配版][粤语版]', '某剧（国语版）'],
+  ];
+  for (const [input, expected] of cases) {
+    assert.equal(formatDubVersionTitle(input), expected, input);
+  }
+});
+
+test('common-util 匹配前剥离括号版本标识', () => {
+  Globals.init({ LOG_LEVEL: 'error' });
+  // 默认杂音清理规则剥离括号内的版本词，统一后的标题按标题主体参与匹配
+  assert.equal(titleMatches('某剧（国语版）(2025)【TV动画】', '某剧'), true, '国语版');
+  assert.equal(titleMatches('某剧（粤语版）(2025)【TV动画】', '某剧'), true, '粤语版');
+  assert.equal(titleMatches('某剧（台配版）(2025)【TV动画】', '某剧'), true, '台配版');
+  assert.equal(titleMatches('某剧（原声）(2025)【TV动画】', '某剧'), true, '原声');
+  assert.equal(titleMatches('某剧（普通话）(2025)【TV动画】', '某剧'), true, '普通话');
+  // 未归一前的空格式写法不被默认规则剥离，标题主体带版本词，说明归一为括号形态的必要性
+  assert.equal(titleMatches('某剧 中配(2025)【TV动画】', '某剧'), true, '包含匹配仍通过');
 });
