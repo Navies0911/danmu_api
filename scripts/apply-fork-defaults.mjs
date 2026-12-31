@@ -134,12 +134,50 @@ export function applyForwardWidgetJs(content) {
   );
 }
 
+export function applyBuildLoonPluginJs(content) {
+  let updated = replaceExactlyOnce(
+    content,
+    /(sources 留空=Docker 默认 )\d+ 源 [^，\r\n]+(，)/,
+    `$15 源 ${DEFAULT_SOURCE_ORDER}$2`,
+    'build-loon-plugin.js plugin desc default sources'
+  );
+
+  updated = replaceExactlyOnce(
+    updated,
+    /^(sources = input,"",tag=启用源,desc=留空=Docker默认)\d+源\([^)\r\n]+\)(;)/m,
+    `$15源(${DEFAULT_SOURCE_ORDER})$2`,
+    'build-loon-plugin.js Argument sources desc'
+  );
+
+  return updated;
+}
+
+export function applyLoonBundleTestJs(content) {
+  let updated = replaceExactlyOnce(
+    content,
+    /(assert\.deepStrictEqual\(\s*unwrap\(freshEnvs\.SOURCE_ORDER\)\s*,\s*)\[[^\]]+\]/,
+    `$1${DEFAULT_SOURCE_ARRAY_LITERAL}`,
+    'loon-bundle.test.js fresh-install SOURCE_ORDER assertion'
+  );
+
+  updated = replaceExactlyOnce(
+    updated,
+    /(留空应为 Docker 默认 )\d+( 源，实际)/,
+    '$15$2',
+    'loon-bundle.test.js fresh-install SOURCE_ORDER message'
+  );
+
+  return updated;
+}
+
 export const FORK_DEFAULT_TARGETS = [
   { path: 'danmu_api/configs/envs.js', transform: applyEnvsJs },
   { path: 'danmu_api/tests/configs/envs.test.js', transform: applyEnvsTestJs },
   { path: 'README.md', transform: applyReadmeMd },
   { path: 'config/.env.example', transform: applyEnvExample },
   { path: 'forward/forward-widget.js', transform: applyForwardWidgetJs },
+  { path: 'build-loon-plugin.js', transform: applyBuildLoonPluginJs },
+  { path: 'danmu_api/tests/loon-bundle.test.js', transform: applyLoonBundleTestJs },
 ];
 
 export function runForkDefaults({ rootDir, checkOnly = false }) {

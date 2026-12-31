@@ -277,8 +277,8 @@ test('Loon bundle: search cache is scoped to source set, fresh-install defaults 
   });
   assert.strictEqual(config.response.status, 200, config.response.body);
   const freshEnvs = JSON.parse(config.response.body).envs;
-  assert.deepStrictEqual(unwrap(freshEnvs.SOURCE_ORDER), ['douban', '360', 'renren', 'hanjutv'],
-    `留空应为 Docker 默认 4 源，实际 ${JSON.stringify(freshEnvs.SOURCE_ORDER)}`);
+  assert.deepStrictEqual(unwrap(freshEnvs.SOURCE_ORDER), ['iqiyi', 'youku', 'imgo', 'tencent', 'bilibili'],
+    `留空应为 Docker 默认 5 源，实际 ${JSON.stringify(freshEnvs.SOURCE_ORDER)}`);
   assert.strictEqual(Number(unwrap(freshEnvs.SEARCH_CACHE_MINUTES)), 3);
   assert.strictEqual(Number(unwrap(freshEnvs.COMMENT_CACHE_MINUTES)), 3);
   assert.strictEqual(Number(unwrap(freshEnvs.VOD_REQUEST_TIMEOUT)), 10000);
