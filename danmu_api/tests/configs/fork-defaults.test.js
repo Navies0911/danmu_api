@@ -4,17 +4,19 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_SOURCE_ORDER,
+  applyBuildLoonPluginJs,
   applyEnvExample,
   applyEnvsJs,
   applyEnvsTestJs,
   applyForwardWidgetJs,
+  applyLoonBundleTestJs,
   applyReadmeMd,
   runForkDefaults,
 } from '../../../scripts/apply-fork-defaults.mjs';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../../..', import.meta.url)));
 
-test('当前仓库的五个自定义目标文件均满足五个官方源默认配置且无漂移', () => {
+test('当前仓库的所有自定义目标文件均满足五个官方源默认配置且无漂移', () => {
   const drifted = runForkDefaults({ rootDir: REPO_ROOT, checkOnly: true });
   assert.deepStrictEqual(drifted, []);
 });
@@ -101,9 +103,38 @@ test('applyForwardWidgetJs 更新 sourceOrder 参数且保留其他参数', () =
   assert.strictEqual(applyForwardWidgetJs(updated), updated);
 });
 
+test('applyBuildLoonPluginJs 与 applyLoonBundleTestJs 更新 Loon 默认源配置且幂等', () => {
+  const buildLoonSample = [
+    '#!desc=说明；sources 留空=Docker 默认 4 源 douban,360,renren,hanjutv，多开逗号分隔如 bilibili,tencent,iqiyi,youku。',
+    '[Argument]',
+    'sources = input,"",tag=启用源,desc=留空=Docker默认4源(douban,360,renren,hanjutv);想多开逗号分隔如 bilibili,tencent,iqiyi',
+  ].join('\n');
+
+  const buildLoonUpdated = applyBuildLoonPluginJs(buildLoonSample);
+  assert.ok(buildLoonUpdated.includes(`sources 留空=Docker 默认 5 源 ${DEFAULT_SOURCE_ORDER}，`));
+  assert.ok(buildLoonUpdated.includes(`desc=留空=Docker默认5源(${DEFAULT_SOURCE_ORDER});`));
+  assert.strictEqual(applyBuildLoonPluginJs(buildLoonUpdated), buildLoonUpdated);
+
+  const loonTestSample = [
+    "  assert.deepStrictEqual(unwrap(freshEnvs.SOURCE_ORDER), ['douban', '360', 'renren', 'hanjutv'],",
+    '    `留空应为 Docker 默认 4 源，实际 ${JSON.stringify(freshEnvs.SOURCE_ORDER)}`);',
+    "  assert.deepStrictEqual(unwrap(JSON.parse(paramConfig.response.body).envs.SOURCE_ORDER), ['iqiyi', 'tencent']);",
+  ].join('\n');
+
+  const loonTestUpdated = applyLoonBundleTestJs(loonTestSample);
+  assert.ok(
+    loonTestUpdated.includes("assert.deepStrictEqual(unwrap(freshEnvs.SOURCE_ORDER), ['iqiyi', 'youku', 'imgo', 'tencent', 'bilibili'],")
+  );
+  assert.ok(loonTestUpdated.includes('留空应为 Docker 默认 5 源，实际'));
+  assert.ok(loonTestUpdated.includes("['iqiyi', 'tencent']"));
+  assert.strictEqual(applyLoonBundleTestJs(loonTestUpdated), loonTestUpdated);
+});
+
 test('锚点缺失时显式抛错而非静默跳过', () => {
   assert.throws(() => applyEnvsJs('export class Envs {}'), /Expected exactly 1 match/);
   assert.throws(() => applyReadmeMd('# Empty README'), /Expected exactly 1 match/);
   assert.throws(() => applyEnvExample('TOKEN=87654321'), /Expected exactly 1 match/);
   assert.throws(() => applyForwardWidgetJs('WidgetMetadata = {}'), /Expected exactly 1 match/);
+  assert.throws(() => applyBuildLoonPluginJs('#!name=danmu_api'), /Expected exactly 1 match/);
+  assert.throws(() => applyLoonBundleTestJs('test("empty", () => {})'), /Expected exactly 1 match/);
 });

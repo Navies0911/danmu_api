@@ -60,6 +60,8 @@ jobs:
 
       - name: Fetch and merge upstream
         id: merge
+        env:
+          FORK_TOKEN_VALID: ${{ steps.token_check.outputs.fork_token_valid }}
         run: |
           set -euo pipefail
 
@@ -86,17 +88,43 @@ jobs:
           UPSTREAM_SHA=$(git rev-parse --short "upstream/$UPSTREAM_BRANCH")
           echo "Syncing upstream/$UPSTREAM_BRANCH ($UPSTREAM_SHA) into main..."
 
+          PRESERVE_HEAD_FILES=(
+            ".github/workflows/sync_fork.yml"
+            ".github/workflows/docker-image.yml"
+            ".github/workflows/build-plugins.yml"
+          )
+          REAPPLY_FILES=(
+            "README.md"
+            "build-loon-plugin.js"
+            "config/.env.example"
+            "danmu_api/configs/envs.js"
+            "danmu_api/tests/configs/envs.test.js"
+            "danmu_api/tests/loon-bundle.test.js"
+            "forward/forward-widget.js"
+          )
+
+          restore_head_file() {
+            local file="$1"
+            if git cat-file -e "HEAD:${file}" 2>/dev/null; then
+              git checkout HEAD -- "$file"
+              git add -- "$file"
+            else
+              git rm -f --ignore-unmatch -- "$file" >/dev/null
+            fi
+          }
+
+          take_upstream_file() {
+            local file="$1"
+            if git cat-file -e "MERGE_HEAD:${file}" 2>/dev/null; then
+              git checkout MERGE_HEAD -- "$file"
+              git add -- "$file"
+            else
+              git rm -f --ignore-unmatch -- "$file" >/dev/null
+            fi
+          }
+
           if ! git merge --no-commit --no-ff "upstream/$UPSTREAM_BRANCH"; then
             echo "Merge paused with conflicts; inspecting conflicted files..."
-
-            KEEP_OURS_FILES=(".github/workflows/sync_fork.yml")
-            REAPPLY_FILES=(
-              "README.md"
-              "config/.env.example"
-              "danmu_api/configs/envs.js"
-              "danmu_api/tests/configs/envs.test.js"
-              "forward/forward-widget.js"
-            )
 
             UNEXPECTED=()
             while IFS= read -r line; do
@@ -104,18 +132,30 @@ jobs:
               status="${line:0:2}"
               file="${line:3}"
               case "$status" in
-                UU)
+                UU|DD|AU|UD|UA|DU|AA)
                   resolved=false
-                  for f in "${KEEP_OURS_FILES[@]}"; do
+
+                  for f in "${PRESERVE_HEAD_FILES[@]}"; do
                     if [[ "$file" == "$f" ]]; then
-                      echo "Resolving known workflow conflict by keeping fork version: $file"
-                      git checkout --ours -- "$file"
-                      git add -- "$file"
+                      echo "Resolving fork-managed workflow conflict by keeping HEAD state: $file ($status)"
+                      restore_head_file "$file"
                       resolved=true
                       break
                     fi
                   done
-                  if [[ "$resolved" == false ]]; then
+
+                  if [[ "$resolved" == false && "$file" == .github/workflows/* ]]; then
+                    if [[ "$FORK_TOKEN_VALID" != "true" ]]; then
+                      echo "Preserving fork workflow state while FORK_SYNC_TOKEN is unavailable: $file ($status)"
+                      restore_head_file "$file"
+                    else
+                      echo "Syncing upstream workflow update after earlier skip: $file ($status)"
+                      take_upstream_file "$file"
+                    fi
+                    resolved=true
+                  fi
+
+                  if [[ "$resolved" == false && "$status" == "UU" ]]; then
                     for f in "${REAPPLY_FILES[@]}"; do
                       if [[ "$file" == "$f" ]]; then
                         echo "Taking upstream version before re-applying fork defaults: $file"
@@ -125,12 +165,10 @@ jobs:
                       fi
                     done
                   fi
+
                   if [[ "$resolved" == false ]]; then
                     UNEXPECTED+=("$status $file")
                   fi
-                  ;;
-                DD|AU|UD|UA|DU|AA)
-                  UNEXPECTED+=("$status $file")
                   ;;
               esac
             done < <(git -c core.quotepath=false status --porcelain=v1)
@@ -143,20 +181,28 @@ jobs:
             fi
           fi
 
-          # 始终保留本仓库自定义的 Fork Sync 工作流，避免上游无冲突改动覆盖自动同步逻辑
-          git checkout HEAD -- .github/workflows/sync_fork.yml
+          # 始终保留本仓库自定义的 Fork Sync 工作流，并防止上游专用发布工作流（Docker Hub / Gist）
+          # 覆盖或写入本仓库导致缺少对应 secrets 时 CI 报错
+          for f in "${PRESERVE_HEAD_FILES[@]}"; do
+            restore_head_file "$f"
+          done
+
+          # 无有效 FORK_SYNC_TOKEN 时跳过其余上游 .github/workflows/* 变更，确保 GITHUB_TOKEN 可正常推送同步提交
+          if [[ "$FORK_TOKEN_VALID" != "true" ]]; then
+            SKIPPED_WORKFLOWS=$(git diff --cached --name-only HEAD -- .github/workflows/ || true)
+            if [[ -n "$SKIPPED_WORKFLOWS" ]]; then
+              SKIPPED_LIST=$(printf '%s' "$SKIPPED_WORKFLOWS" | tr '\n' ',' | sed 's/,$//')
+              echo "::warning::Skipping upstream .github/workflows/* changes (${SKIPPED_LIST}) because FORK_SYNC_TOKEN is unavailable/expired and GITHUB_TOKEN cannot push workflow files. Renew FORK_SYNC_TOKEN (Contents: write + Workflows: write) if you also want upstream workflow updates synced."
+              git rm -rf --ignore-unmatch -- .github/workflows >/dev/null
+              git checkout HEAD -- .github/workflows
+            fi
+          fi
 
           # 在上游最新代码之上幂等重放五个官方源的默认配置，并校验全部锚点无漂移
           node scripts/apply-fork-defaults.mjs
           node scripts/apply-fork-defaults.mjs --check
 
-          git add -- \
-            .github/workflows/sync_fork.yml \
-            README.md \
-            config/.env.example \
-            danmu_api/configs/envs.js \
-            danmu_api/tests/configs/envs.test.js \
-            forward/forward-widget.js
+          git add -- "${REAPPLY_FILES[@]}"
 
           if [[ -n "$(git diff --name-only --diff-filter=U)" ]]; then
             echo "::error::Unresolved conflict markers remain after auto-resolution."
